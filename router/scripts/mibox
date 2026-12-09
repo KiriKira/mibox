@@ -10,10 +10,12 @@ TUNE="$BASE_DIR/scripts/tune.sh"
 UPD="$BASE_DIR/scripts/update.sh"
 ENV_FILE="$BASE_DIR/etc/env.conf"
 CONF="$BASE_DIR/etc/config.json"
+SOURCES_FILE="$BASE_DIR/etc/sources.conf"
+RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
+VPN_FILE="$BASE_DIR/etc/vpn_bypass.conf"
 MAC_FILE="$BASE_DIR/etc/bypass.mac"
 IP_FILE="$BASE_DIR/etc/bypass.ip"
 
-# ANSI 颜色
 C_RESET="\033[0m"
 C_BOLD="\033[1m"
 C_DIM="\033[2m"
@@ -70,6 +72,35 @@ set_env_kv() {
     fi
 }
 
+list_numbered_file() {
+    file="$1"
+    [ -s "$file" ] || { echo "    (空)"; return 0; }
+    awk '
+        {
+            s = $0; sub(/^[[:space:]]+/, "", s)
+            if (s == "" || substr(s, 1, 1) == "#") next
+            n++
+            printf "    %2d) %s\n", n, s
+        }
+        END { if (n == 0) print "    (空)" }
+    ' "$file"
+}
+
+delete_numbered_line() {
+    file="$1"
+    idx="$2"
+    [ -s "$file" ] || return 1
+    awk -v target="$idx" '
+        {
+            s = $0; sub(/^[[:space:]]+/, "", s)
+            if (s == "" || substr(s, 1, 1) == "#") { print; next }
+            n++
+            if (n == target) next
+            print
+        }
+    ' "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+}
+
 pause_key() {
     printf "\n${C_DIM}按回车返回菜单...${C_RESET}"
     read -r _dummy
@@ -101,10 +132,6 @@ cmd_bench() {
     curl -s -x http://127.0.0.1:7890 -o /dev/null -w "%{speed_download} B/s (总耗时 %{time_total}s)\n" --max-time 15 "https://speed.cloudflare.com/__down?bytes=5000000" || echo "FAIL"
     printf "  Baidu 直连延迟          : "
     curl -s -o /dev/null -w "HTTP %{http_code}  TTFB=%{time_starttransfer}s\n" --max-time 5 https://www.baidu.com/ || echo "FAIL"
-    printf "  本机 DNS (:1053) 测试   : "
-    t0="$(date +%s)"
-    nslookup www.google.com 127.0.0.1 >/dev/null 2>&1 || true
-    echo "done"
     [ -x "$TUNE" ] && "$TUNE" status
 }
 
@@ -211,6 +238,145 @@ tui_service_menu() {
     esac
 }
 
+tui_sources_menu() {
+    touch "$SOURCES_FILE"
+    while true; do
+        echo ""
+        echo "  === 当前订阅 URL 与自建节点清单 ($SOURCES_FILE) ==="
+        list_numbered_file "$SOURCES_FILE"
+        echo ""
+        echo "  1) 添加机场订阅 URL (https://...)"
+        echo "  2) 添加自建节点 URI (vless:// / hysteria2:// / trojan://)"
+        echo "  3) 按序号删除条目"
+        echo "  4) 立即通过 Worker 转换并热更新生效"
+        printf "  请选择 [0 返回]: "
+        read -r ch
+        case "$ch" in
+            1)
+                printf "  输入订阅链接 (https://...): "
+                read -r sub
+                if [ -n "$sub" ]; then
+                    echo "$sub" >> "$SOURCES_FILE"
+                    echo "  已添加订阅链接。"
+                fi
+                ;;
+            2)
+                printf "  输入节点 URI (vless:// / hysteria2:// / trojan://): "
+                read -r uri
+                if [ -n "$uri" ]; then
+                    printf "  挂载策略组（回车默认 👉 手动选择，多个用逗号如 👉 手动选择,🤖 AI 平台）: "
+                    read -r grps
+                    if [ -n "$grps" ]; then
+                        echo "${uri} | ${grps}" >> "$SOURCES_FILE"
+                    else
+                        echo "$uri" >> "$SOURCES_FILE"
+                    fi
+                    echo "  已添加自建节点。"
+                fi
+                ;;
+            3)
+                printf "  输入要删除的序号: "
+                read -r idx
+                [ -n "$idx" ] && delete_numbered_line "$SOURCES_FILE" "$idx" && echo "  已删除 #$idx。"
+                ;;
+            4)
+                "$UPD"
+                pause_key
+                ;;
+            0|"") return 0 ;;
+        esac
+    done
+}
+
+tui_rules_menu() {
+    touch "$RULES_FILE"
+    while true; do
+        echo ""
+        echo "  === 自定义分流规则 ($RULES_FILE) ==="
+        list_numbered_file "$RULES_FILE"
+        echo ""
+        echo "  支持: WILDCARD (*.foo.com / gp-*.corp.com)、DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR"
+        echo "  常用目标: DIRECT / REJECT / 🚀 节点选择 / 🤖 AI 平台 / 🇭🇰 香港节点 / 🇯🇵 日本节点 / 🇺🇸 美国节点"
+        echo ""
+        echo "  1) 添加自定义规则"
+        echo "  2) 按序号删除规则"
+        echo "  3) 立即通过 Worker 重新生成并热生效"
+        printf "  请选择 [0 返回]: "
+        read -r ch
+        case "$ch" in
+            1)
+                echo "  选择类型: 1)WILDCARD通配符  2)DOMAIN-SUFFIX  3)DOMAIN精确  4)DOMAIN-KEYWORD  5)IP-CIDR"
+                printf "  类型 [1-5]: "
+                read -r tnum
+                case "$tnum" in
+                    1) rtype="WILDCARD" ;;
+                    2) rtype="DOMAIN-SUFFIX" ;;
+                    3) rtype="DOMAIN" ;;
+                    4) rtype="DOMAIN-KEYWORD" ;;
+                    5) rtype="IP-CIDR" ;;
+                    *) continue ;;
+                esac
+                printf "  匹配值 (如 *.plex.tv / example.com / 1.2.3.4/32): "
+                read -r rval
+                printf "  目标策略组 (回车默认 DIRECT): "
+                read -r rout
+                rout="${rout:-DIRECT}"
+                if [ -n "$rval" ]; then
+                    echo "${rtype},${rval},${rout}" >> "$RULES_FILE"
+                    echo "  已添加规则: ${rtype},${rval},${rout}"
+                fi
+                ;;
+            2)
+                printf "  输入要删除的序号: "
+                read -r idx
+                [ -n "$idx" ] && delete_numbered_line "$RULES_FILE" "$idx" && echo "  已删除 #$idx。"
+                ;;
+            3)
+                "$UPD"
+                pause_key
+                ;;
+            0|"") return 0 ;;
+        esac
+    done
+}
+
+tui_vpn_bypass_menu() {
+    touch "$VPN_FILE"
+    while true; do
+        echo ""
+        echo "  === 防双重代理节点 & VPN 网关直连放行 ($VPN_FILE) ==="
+        echo "  (这里的域名/通配符/IP 均强制免 FakeIP + 路由 DIRECT + IP 进内核 ipset 绕过)"
+        list_numbered_file "$VPN_FILE"
+        echo ""
+        echo "  1) 添加放行域名 / 通配符 / IP (如 *.company-vpn.com / 1.2.3.4/32)"
+        echo "  2) 按序号删除条目"
+        echo "  3) 立即同步防火墙 & 通过 Worker 热更新生效"
+        printf "  请选择 [0 返回]: "
+        read -r ch
+        case "$ch" in
+            1)
+                printf "  输入域名、通配符或 IP/CIDR: "
+                read -r v
+                if [ -n "$v" ]; then
+                    echo "$v" >> "$VPN_FILE"
+                    echo "  已添加: $v"
+                fi
+                ;;
+            2)
+                printf "  输入要删除的序号: "
+                read -r idx
+                [ -n "$idx" ] && delete_numbered_line "$VPN_FILE" "$idx" && echo "  已删除 #$idx。"
+                ;;
+            3)
+                "$FW" restart
+                "$UPD" || true
+                pause_key
+                ;;
+            0|"") return 0 ;;
+        esac
+    done
+}
+
 tui_stats_menu() {
     echo ""
     echo "  1) 查看今日节点流量排行        2) 查看今日 Top 15 被代理域名/IP"
@@ -284,7 +450,7 @@ tui_fw_tune_menu() {
     echo ""
     echo "  1) 重新应用防火墙规则          2) 重新应用内核与 CPU 调优"
     echo "  3) 切换 CPU 策略 (performance / ondemand)"
-    echo "  4) 修改常用端口列表（留空为全端口）"
+    echo "  4) 修改常用端口列表（输入 all 为全端口）"
     echo "  5) 一键代理速度与延迟自检"
     printf "  请选择 [0 返回]: "
     read -r ch
@@ -302,7 +468,7 @@ tui_fw_tune_menu() {
             pause_key
             ;;
         4)
-            printf "  输入端口列表（逗号分隔，回车恢复默认，输入 all 为全端口）: "
+            printf "  输入端口列表（逗号分隔，输入 all 为全端口）: "
             read -r ports
             if [ "$ports" = "all" ]; then
                 set_env_kv COMMON_PORTS ""
@@ -350,10 +516,10 @@ tui_worker_menu() {
     echo "  当前 WORKER_URL   : ${WORKER_URL:-（未配置）}"
     echo "  当前 WORKER_TOKEN : $([ -n "$WORKER_TOKEN" ] && echo "已配置" || echo "未配置")"
     echo ""
-    printf "  输入新的 WORKER_URL（直接回车保持不变）: "
+    printf "  输入新的 WORKER_URL（如 https://mi-singbox-sub.xxx.workers.dev，回车不变）: "
     read -r u
     [ -n "$u" ] && set_env_kv WORKER_URL "$u"
-    printf "  输入新的 WORKER_TOKEN（直接回车保持不变）: "
+    printf "  输入新的 WORKER_TOKEN（回车不变）: "
     read -r t
     [ -n "$t" ] && set_env_kv WORKER_TOKEN "$t"
     echo "  已保存到 $ENV_FILE。"
@@ -364,28 +530,31 @@ run_tui() {
     while true; do
         draw_header
         echo "  1) 启动 / 重启 / 停止 / 热重载服务"
-        echo "  2) 更新订阅配置（Worker 拉取 + 校验 + 热重载）"
-        echo "  3) 更新本地规则集 (.srs & cn_ip.txt)"
-        echo "  4) 流量统计（节点排行 / 被代理域名 / 开关 / 清空）"
-        echo "  5) 防火墙、性能调优与一键测速"
-        echo "  6) 局域网绕过白名单管理（MAC / IP）"
-        echo "  7) 配置 Cloudflare Worker 地址与 Token"
-        echo "  8) 查看详细运行状态与防火墙计数"
-        echo "  9) 一键回滚到原 ShellCrash"
-        echo "  0) 退出"
+        echo "  2) 订阅链接与自建节点管理（增删多订阅 / vless / hy2 / trojan）"
+        echo "  3) 自定义分流规则管理（通配符 *.xx / 域名 / IP -> 指定代理或直连）"
+        echo "  4) 防双重代理 & VPN 网关放行管理（GlobalConnect / WireGuard 等）"
+        echo "  5) 立即从 Worker 更新配置  /  u) 更新本地规则集 (.srs & cn_ip)"
+        echo "  6) 流量统计（节点排行 / 被代理域名 / 开关 / 清空）"
+        echo "  7) 防火墙、性能调优与一键测速"
+        echo "  8) 局域网绕过设备白名单管理（MAC / IP）"
+        echo "  9) 配置 Cloudflare Worker 地址与 Token"
+        echo "  s) 查看详细状态与防火墙计数   r) 一键回滚原 ShellCrash   0) 退出"
         echo ""
-        printf "  请输入序号 [0-9]: "
+        printf "  请输入选项: "
         read -r choice
         case "$choice" in
             1) tui_service_menu ;;
-            2) "$UPD"; pause_key ;;
-            3) "$UPD" --rules; "$FW" restart; "$INIT" reload; pause_key ;;
-            4) tui_stats_menu ;;
-            5) tui_fw_tune_menu ;;
-            6) tui_bypass_menu ;;
-            7) tui_worker_menu ;;
-            8) cmd_status; pause_key ;;
-            9)
+            2) tui_sources_menu ;;
+            3) tui_rules_menu ;;
+            4) tui_vpn_bypass_menu ;;
+            5) "$UPD"; pause_key ;;
+            u|U) "$UPD" --rules; "$FW" restart; "$INIT" reload; pause_key ;;
+            6) tui_stats_menu ;;
+            7) tui_fw_tune_menu ;;
+            8) tui_bypass_menu ;;
+            9) tui_worker_menu ;;
+            s|S) cmd_status; pause_key ;;
+            r|R)
                 printf "  确认停用 mi-singbox 并切回原 ShellCrash？(y/N): "
                 read -r yn
                 if [ "$yn" = "y" ] || [ "$yn" = "Y" ]; then
@@ -398,7 +567,6 @@ run_tui() {
     done
 }
 
-# 无参数时直接进入交互式 TUI（和输入 crash 一样！）
 if [ $# -eq 0 ]; then
     run_tui
     exit 0

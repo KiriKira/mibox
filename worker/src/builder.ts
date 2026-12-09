@@ -1,4 +1,5 @@
 import { applyMultiplex, deduplicateTags, type CustomNodeInput, type MuxPolicy, type SingboxOutbound } from './parser.ts';
+import { compileDirectBypassEntries, compileRuleLines, extractProxyNodeBypasses } from './rules.ts';
 
 export interface BuildConfigOptions {
   airportNodes: SingboxOutbound[];
@@ -8,13 +9,20 @@ export interface BuildConfigOptions {
   rulesetMode?: 'local' | 'remote';
   clientSubnet?: string;
   muxPolicy?: MuxPolicy;
+  /** Clash/ShellCrash/wildcard rule lines (e.g. `WILDCARD,*.plex.tv,DIRECT`) */
+  customRuleLines?: string[];
+  /** Raw sing-box JSON route rules (prepended ahead of customRuleLines) */
   extraRules?: Record<string, unknown>[];
+  /** Extra VPN / proxy-server / homelab domains, wildcards, or IP/CIDRs to bypass FakeIP & route DIRECT */
+  directBypassEntries?: string[];
+  /** Disable built-in default ShellCrash migrated rules when caller provides full customRuleLines */
+  includeDefaultRules?: boolean;
   statsEnabled?: boolean;
 }
 
 const REGION_DEFS: Array<{ tag: string; re: RegExp }> = [
   { tag: '🇭🇰 香港节点', re: /香港|HK|Hong\s*Kong|🇭🇰/i },
-  { tag: '🇹🇼 台湾节点', re: /台湾|台灣|TW|Taiwan|🇹🇼/i },
+  { tag: '🇹🇼 台湾节点', re: /台湾|台灣|TW|Taiwan|Taipei|🇹🇼/i },
   { tag: '🇯🇵 日本节点', re: /日本|JP|Japan|Tokyo|Osaka|🇯🇵/i },
   { tag: '🇸🇬 新加坡节点', re: /新加坡|狮城|SG|Singapore|🇸🇬/i },
   { tag: '🇺🇸 美国节点', re: /美国|美國|US|United\s*States|Los\s*Angeles|San\s*Jose|Seattle|🇺🇸/i },
@@ -39,15 +47,31 @@ const RULESET_LIST: Array<{ tag: string; file: string; detour: string }> = [
   { tag: 'proxy', file: 'proxy.srs', detour: '🚀 节点选择' },
 ];
 
-const FAKEIP_BYPASS_DOMAINS = [
+/** Migrated from ShellCrash fake_ip_filter + fake_ip_filter.list (clean, without broken `*`) */
+const BASE_FAKEIP_BYPASS_DOMAINS = [
   'time-ios.apple.com',
   'time1.cloud.tencent.com',
   'music.163.com',
+  'musicapi.taihe.com',
+  'music.taihe.com',
+  'songsearch.kugou.com',
+  'trackercdn.kugou.com',
+  'api-jooxtt.sanook.com',
+  'api.joox.com',
+  'joox.com',
   'y.qq.com',
+  'streamoc.music.tc.qq.com',
+  'mobileoc.music.tc.qq.com',
+  'isure.stream.qqmusic.qq.com',
+  'dl.stream.qqmusic.qq.com',
+  'aqqmusic.tc.qq.com',
+  'amobile.music.tc.qq.com',
+  'music.migu.cn',
   'localhost.ptlogin2.qq.com',
   'localhost.sec.qq.com',
   'xnotify.xboxlive.com',
   'proxy.golang.org',
+  'heartbeat.belkin.com',
   'mesu.apple.com',
   'swscan.apple.com',
   'swquery.apple.com',
@@ -56,72 +80,120 @@ const FAKEIP_BYPASS_DOMAINS = [
   'swdist.apple.com',
   'lens.l.google.com',
   'na.b.g-tun.com',
+  'ff.dorado.sdo.com',
+  'shark007.net',
+  'adguardteam.github.io',
+  'adrules.top',
+  'anti-ad.net',
+  'local.adguard.org',
+  'static.adtidy.org',
+  'ps.res.netease.com',
 ];
 
-const FAKEIP_BYPASS_SUFFIXES = [
+const BASE_FAKEIP_BYPASS_SUFFIXES = [
   'kiri.homes',
   'openkiri.zip',
   'lan',
   'localdomain',
+  'example',
+  'invalid',
   'localhost',
+  'test',
   'local',
   'home.arpa',
+  'direct',
   'miwifi.com',
   'time.edu.cn',
   'ntp.org.cn',
   'pool.ntp.org',
+  'music.163.com',
+  '126.net',
+  'kuwo.cn',
+  'y.qq.com',
+  'xiami.com',
+  'music.migu.cn',
   'msftconnecttest.com',
   'msftncsi.com',
+  'kk-rays.com',
   'steamcontent.com',
   'srv.nintendo.net',
   'n.n.srv.nintendo.net',
   'cdn.nintendo.net',
   'battle.net',
   'battlenet.com.cn',
+  'wotgame.cn',
+  'wggames.cn',
+  'wowsgame.cn',
+  'wargaming.net',
+  'linksys.com',
+  'linksyssmartwifi.com',
+  'router.asus.com',
+  'square-enix.com',
+  'finalfantasyxiv.com',
+  'ffxiv.com',
+  'ff14.sdo.com',
   'mcdn.bilivideo.cn',
+  'media.dssott.com',
   'market.xiaomi.com',
   'cmbchina.com',
   'cmbimg.com',
+  'sandai.net',
+  'n0808.com',
+  '3gppnetwork.org',
+  'uu.163.com',
+  'pub.3gppnetwork.org',
   'oray.com',
   'orayimg.com',
+  'gcloudcs.com',
+  'gcloudsdk.com',
+  'dynv6.net',
 ];
 
-const DEFAULT_CUSTOM_RULES: Record<string, unknown>[] = [
-  {
-    domain_suffix: [
-      'cmbchina.com',
-      'cmbchina.cn',
-      'cmbimg.com',
-      'lianjia.com',
-      'ziroom.com',
-      'ke.com',
-      'ljcdn.com',
-      '95516.com',
-      'ks-live.com',
-      'aisee.tv',
-      'gitv.tv',
-      'agoda.com',
-      'deepseek.com',
-      'us-east-1.amazonaws.com',
-      'synopsys.com',
-      'openkiri.zip',
-      'kiri.homes',
-    ],
-    outbound: 'DIRECT',
-  },
-  { domain_keyword: ['pikpak'], outbound: 'DIRECT' },
-  { domain: ['assets.plex.tv'], outbound: '🚀 节点选择' },
-  { domain_suffix: ['plex.tv'], outbound: 'DIRECT' },
-  {
-    domain_suffix: ['openrouter.ai', 'notebooklm.google', 'opencode.ai', 'nousresearch.com'],
-    outbound: '🤖 AI 平台',
-  },
-  { domain_suffix: ['javdb.com', 'jdbstatic.com'], outbound: '🇭🇰 香港节点' },
-  { domain_keyword: ['gov.hk'], outbound: '🇭🇰 香港节点' },
-  {
-    domain_suffix: ['nuget.org', 'jpopsuki.eu', 'tarolink.top', 'mistral.ai'],
-    outbound: '🚀 节点选择',
-  },
+const BASE_FAKEIP_BYPASS_REGEXES = [
+  '^time[1-7]?\\..*\\.(com|gov|edu\\.cn|apple\\.com)$',
+  '^ntp[1-7]?\\..*\\.com$',
+  '^localhost\\..*\\.weixin\\.qq\\.com$',
+  '^xbox\\..*\\.microsoft\\.com$',
+  '^.*\\.xboxlive\\.com$',
+  '^.+\\.stun\\..*$',
+];
+
+/** Default migrated rules from ShellCrash /data/other/ShellCrash/yamls/rules.yaml */
+export const DEFAULT_SHELLCRASH_RULE_LINES: string[] = [
+  'DOMAIN-SUFFIX,cmbchina.com,DIRECT',
+  'DOMAIN-SUFFIX,cmbchina.cn,DIRECT',
+  'DOMAIN-SUFFIX,cmbimg.com,DIRECT',
+  'DOMAIN-SUFFIX,lianjia.com,DIRECT',
+  'DOMAIN-SUFFIX,ziroom.com,DIRECT',
+  'DOMAIN-SUFFIX,ke.com,DIRECT',
+  'DOMAIN-SUFFIX,ljcdn.com,DIRECT',
+  'DOMAIN-SUFFIX,95516.com,DIRECT',
+  'DOMAIN-SUFFIX,ks-live.com,DIRECT',
+  'DOMAIN-SUFFIX,aisee.tv,DIRECT',
+  'DOMAIN-SUFFIX,gitv.tv,DIRECT',
+  'DOMAIN-SUFFIX,agoda.com,DIRECT',
+  'DOMAIN-SUFFIX,nuget.org,🚀 节点选择',
+  'DOMAIN-SUFFIX,deepseek.com,DIRECT',
+  'DOMAIN-KEYWORD,pikpak,DIRECT',
+  'DOMAIN-SUFFIX,jpopsuki.eu,🚀 节点选择',
+  'DOMAIN,assets.plex.tv,🚀 节点选择',
+  'WILDCARD,*.plex.tv,DIRECT',
+  'DOMAIN,plex.tv,DIRECT',
+  'DOMAIN-SUFFIX,us-east-1.amazonaws.com,DIRECT',
+  'DOMAIN-SUFFIX,synopsys.com,DIRECT',
+  'DOMAIN-SUFFIX,githu.com,🚀 节点选择',
+  'DOMAIN-SUFFIX,openrouter.ai,🤖 AI 平台',
+  'DOMAIN-SUFFIX,javdb.com,🇭🇰 香港节点',
+  'DOMAIN-SUFFIX,jdbstatic.com,🇭🇰 香港节点',
+  'DOMAIN-SUFFIX,tarolink.top,🚀 节点选择',
+  'DOMAIN-SUFFIX,notebooklm.google,🤖 AI 平台',
+  'DOMAIN-SUFFIX,opencode.ai,🤖 AI 平台',
+  'DOMAIN-SUFFIX,openkiri.zip,DIRECT',
+  'DOMAIN-SUFFIX,nousresearch.com,🤖 AI 平台',
+  'DOMAIN-KEYWORD,gov.hk,🇭🇰 香港节点',
+  'DOMAIN-SUFFIX,mistral.ai,🚀 节点选择',
+  'IP-CIDR,103.136.187.119/32,DIRECT',
+  'IP-CIDR,43.167.28.186/32,DIRECT',
 ];
 
 function stripCustomMeta(node: CustomNodeInput): SingboxOutbound {
@@ -130,7 +202,7 @@ function stripCustomMeta(node: CustomNodeInput): SingboxOutbound {
 }
 
 function tuneOutboundDialer(node: SingboxOutbound): SingboxOutbound {
-  // Note: Do NOT blindly enable tcp_fast_open on China PPPoE WAN — middleboxes often drop SYN+DATA
+  // Note: Do NOT enable tcp_fast_open on China PPPoE WAN — middleboxes often drop SYN+DATA
   // causing a 200-300ms retransmit penalty. Keep TCP keep-alive warm instead.
   if (node.type === 'trojan' || node.type === 'vless') {
     return {
@@ -142,8 +214,20 @@ function tuneOutboundDialer(node: SingboxOutbound): SingboxOutbound {
   return node;
 }
 
+function uniqueStrings(lists: string[][]): string[] {
+  const s = new Set<string>();
+  for (const arr of lists) {
+    for (const item of arr) {
+      if (item) s.add(item);
+    }
+  }
+  return [...s];
+}
+
 export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unknown> {
-  const rulesetBase = (opts.rulesetBaseUrl || 'https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset').replace(/\/+$/, '');
+  const rulesetBase = (
+    opts.rulesetBaseUrl || 'https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset'
+  ).replace(/\/+$/, '');
   const clientSubnet = opts.clientSubnet || '116.228.111.0/24';
 
   const customList = opts.customNodes || [];
@@ -155,6 +239,19 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
   const airportCount = airportWithMux.length;
   const airportTags = allLeafNodes.slice(0, airportCount).map((n) => n.tag);
   const customTags = allLeafNodes.slice(airportCount).map((n) => n.tag);
+
+  // 1. Auto anti-double-tunneling: exempt ALL proxy node domains, shared airport parent suffixes, and IPs!
+  const proxyBypass = extractProxyNodeBypasses(allLeafNodes);
+
+  // 2. Compile user VPN / extra proxy / homelab bypass entries
+  const userBypass = compileDirectBypassEntries(opts.directBypassEntries || []);
+
+  // 3. Compile custom rules (user rules first, optionally followed by migrated ShellCrash defaults)
+  const effectiveRuleLines = [
+    ...(opts.customRuleLines || []),
+    ...(opts.includeDefaultRules === false ? [] : DEFAULT_SHELLCRASH_RULE_LINES),
+  ];
+  const compiledRules = compileRuleLines(effectiveRuleLines);
 
   // Extra group attachment from custom nodes
   const extraGroupMembers = new Map<string, string[]>();
@@ -176,7 +273,7 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
   const fallbackMember = manualCandidates.length > 0 ? manualCandidates : ['DIRECT'];
   const autoMembers = autoCandidates.length > 0 ? autoCandidates : fallbackMember;
 
-  // Build region urltest groups (only include non-empty regions, fallback to autoMembers so rules never reference missing tags)
+  // Build region urltest groups
   const regionOutbounds: Record<string, unknown>[] = [];
   const activeRegionTags: string[] = [];
   for (const reg of REGION_DEFS) {
@@ -194,7 +291,6 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
         tolerance: 30,
       });
     } else {
-      // Keep selector pointing to main selector so rules referencing region tag never break config check
       regionOutbounds.push({
         type: 'selector',
         tag: reg.tag,
@@ -217,14 +313,6 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
   };
 
   const mainChoices = [...new Set(['♻️ 自动选择', '👉 手动选择', ...activeRegionTags, 'DIRECT'])];
-
-  // Collect custom node server IPs so router never loops back into proxy
-  const customDirectIPs: string[] = [];
-  for (const n of customClean) {
-    if (typeof n.server === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(n.server)) {
-      customDirectIPs.push(`${n.server}/32`);
-    }
-  }
 
   const outbounds: Record<string, unknown>[] = [
     {
@@ -276,6 +364,45 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
     ...allLeafNodes,
   ];
 
+  // Build anti-double-tunnel & VPN direct rules (highest priority after clash_mode & private IP!)
+  const bypassRouteRules: Record<string, unknown>[] = [];
+  const allDirectBypassDomains = uniqueStrings([proxyBypass.domains, userBypass.domains]);
+  const allDirectBypassSuffixes = uniqueStrings([proxyBypass.suffixes, userBypass.suffixes]);
+  const allDirectBypassRegexes = uniqueStrings([userBypass.regexes]);
+  const allDirectBypassCidrs = uniqueStrings([proxyBypass.cidrs, userBypass.cidrs]);
+
+  if (allDirectBypassDomains.length > 0) {
+    bypassRouteRules.push({ domain: allDirectBypassDomains, outbound: 'DIRECT' });
+  }
+  if (allDirectBypassSuffixes.length > 0) {
+    bypassRouteRules.push({ domain_suffix: allDirectBypassSuffixes, outbound: 'DIRECT' });
+  }
+  if (allDirectBypassRegexes.length > 0) {
+    bypassRouteRules.push({ domain_regex: allDirectBypassRegexes, outbound: 'DIRECT' });
+  }
+  if (allDirectBypassCidrs.length > 0) {
+    bypassRouteRules.push({ ip_cidr: allDirectBypassCidrs, outbound: 'DIRECT' });
+  }
+
+  // Merge DNS FakeIP bypass lists: base + proxy nodes + VPN/direct bypasses + DIRECT custom rules
+  const dnsDirectDomains = uniqueStrings([
+    BASE_FAKEIP_BYPASS_DOMAINS,
+    proxyBypass.domains,
+    userBypass.domains,
+    compiledRules.directDnsDomains,
+  ]);
+  const dnsDirectSuffixes = uniqueStrings([
+    BASE_FAKEIP_BYPASS_SUFFIXES,
+    proxyBypass.suffixes,
+    userBypass.suffixes,
+    compiledRules.directDnsSuffixes,
+  ]);
+  const dnsDirectRegexes = uniqueStrings([
+    BASE_FAKEIP_BYPASS_REGEXES,
+    userBypass.regexes,
+    compiledRules.directDnsRegexes,
+  ]);
+
   const routeRules: Record<string, unknown>[] = [
     // FakeIP (198.18.0.0/15) already provides exact domain via reverse_mapping —
     // only sniff non-FakeIP connections (saves TLS peek/parse on ~95% of LAN traffic)
@@ -291,9 +418,14 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
     { clash_mode: 'Direct', outbound: 'DIRECT' },
     { clash_mode: 'Global', outbound: 'GLOBAL' },
     { ip_is_private: true, outbound: 'DIRECT' },
-    ...(customDirectIPs.length > 0 ? [{ ip_cidr: customDirectIPs, outbound: 'DIRECT' }] : []),
+    // Standard VPN ports (WireGuard / IPsec / OpenVPN / L2TP / Tailscale) always DIRECT even if COMMON_PORTS is off
+    { port: [500, 1194, 1701, 1723, 4500, 41641, 51820], outbound: 'DIRECT' },
+    // Proxy servers (anti-double-tunnel) & VPN gateways always DIRECT
+    ...bypassRouteRules,
+    // User extra JSON rules & ordered custom rules (exact / wildcard / suffix / keyword / ip_cidr)
     ...(opts.extraRules || []),
-    ...DEFAULT_CUSTOM_RULES,
+    ...compiledRules.routeRules,
+    // Binary .srs rule-sets
     { rule_set: ['private'], outbound: 'DIRECT' },
     { rule_set: ['ai'], outbound: '🤖 AI 平台' },
     { rule_set: ['youtube'], outbound: '📹 油管视频' },
@@ -387,8 +519,9 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
         { preferred_by: 'dns_hosts', action: 'route', server: 'dns_hosts' },
         { clash_mode: 'Direct', action: 'route', server: 'dns_direct' },
         { domain_suffix: ['services.googleapis.cn'], query_type: ['A', 'AAAA'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
-        { domain: FAKEIP_BYPASS_DOMAINS, action: 'route', server: 'dns_direct' },
-        { domain_suffix: FAKEIP_BYPASS_SUFFIXES, action: 'route', server: 'dns_direct' },
+        { domain: dnsDirectDomains, action: 'route', server: 'dns_direct' },
+        { domain_suffix: dnsDirectSuffixes, action: 'route', server: 'dns_direct' },
+        ...(dnsDirectRegexes.length > 0 ? [{ domain_regex: dnsDirectRegexes, action: 'route', server: 'dns_direct' }] : []),
         { clash_mode: 'Global', query_type: ['A', 'AAAA'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
         { rule_set: ['cn', 'private'], action: 'route', server: 'dns_direct' },
         { query_type: ['A', 'AAAA'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },

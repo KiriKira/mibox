@@ -525,6 +525,35 @@ function parseUriLine(line: string): SingboxOutbound | null {
   return null;
 }
 
+/**
+ * Parse a single node URI line (`vless://...`, `hysteria2://...`, `hy2://...`, `trojan://...`)
+ * with optional trailing group hints: `<uri> | 👉 手动选择,🤖 AI 平台`
+ */
+export function parseNodeUriEntry(rawLine: string): CustomNodeInput | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+
+  let uriPart = trimmed;
+  let groups: string[] | undefined;
+  const pipeIdx = trimmed.indexOf(' | ');
+  if (pipeIdx > 0) {
+    uriPart = trimmed.slice(0, pipeIdx).trim();
+    groups = trimmed
+      .slice(pipeIdx + 3)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  const parsed = parseUriLine(uriPart);
+  if (!parsed) return null;
+  return {
+    ...parsed,
+    groups: groups && groups.length > 0 ? groups : ['👉 手动选择'],
+    include_in_auto: false,
+  };
+}
+
 /** Parse either Clash YAML or Base64 / plain URI subscription text into sing-box outbounds */
 export function parseSubscription(rawText: string): SingboxOutbound[] {
   const trimmed = rawText.trim();

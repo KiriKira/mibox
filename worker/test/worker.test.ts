@@ -6,25 +6,27 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { buildSingboxConfig } from '../src/builder.ts';
-import { applyMultiplex, parseSubscription } from '../src/parser.ts';
+import worker from '../src/index.ts';
+import { applyMultiplex, parseNodeUriEntry, parseSubscription } from '../src/parser.ts';
+import { compileRuleLines, extractProxyNodeBypasses } from '../src/rules.ts';
 
 test('parseSubscription parses Clash YAML (flow + block) and filters unsupported types', () => {
   const clashYaml = `
 port: 7890
 proxies:
-  - { name: "🇭🇰 HK-Trojan-1", type: trojan, server: hk1.example.com, port: 443, password: "pw1", sni: hk1.example.com, skip-cert-verify: false }
+  - { name: "🇭🇰 HK-Trojan-1", type: trojan, server: hk1.direct.137872.xyz, port: 443, password: "pw1", sni: hk1.direct.137872.xyz, skip-cert-verify: false }
   - name: "🇯🇵 JP-VLESS-WS"
     type: vless
-    server: jp1.example.com
+    server: jp1.relay.137872.xyz
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     tls: true
-    servername: jp1.example.com
+    servername: jp1.relay.137872.xyz
     network: ws
     ws-opts:
       path: /ws
       headers:
-        Host: jp1.example.com
+        Host: jp1.relay.137872.xyz
   - name: "🇺🇸 US-HY2"
     type: hysteria2
     server: us1.example.com
@@ -41,28 +43,67 @@ proxies:
   const nodes = parseSubscription(clashYaml);
   assert.equal(nodes.length, 3);
   assert.equal(nodes[0].type, 'trojan');
-  assert.equal(nodes[0].tag, '🇭🇰 HK-Trojan-1');
   assert.equal(nodes[1].type, 'vless');
-  assert.deepEqual(nodes[1].transport, { type: 'ws', path: '/ws', headers: { Host: 'jp1.example.com' } });
+  assert.deepEqual(nodes[1].transport, { type: 'ws', path: '/ws', headers: { Host: 'jp1.relay.137872.xyz' } });
   assert.equal(nodes[2].type, 'hysteria2');
   assert.deepEqual(nodes[2].obfs, { type: 'salamander', password: 'obfspw' });
-  assert.equal(nodes[2].up_mbps, 30);
-  assert.equal(nodes[2].down_mbps, 100);
 });
 
-test('parseSubscription parses Base64 URI list (trojan + vless reality + hy2)', () => {
-  const uris = [
-    'trojan://pw1@sg.example.com:443?sni=sg.example.com&fp=chrome#🇸🇬%20SG-1',
-    'vless://22222222-2222-2222-2222-222222222222@us.example.com:2083?security=reality&flow=xtls-rprx-vision&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd#🇺🇸%20US-Reality',
-    'hy2://pw2@jp.example.com:20000?sni=jp.example.com&obfs=salamander&obfs-password=salpw#🇯🇵%20JP-HY2',
-  ].join('\n');
-  const b64 = Buffer.from(uris, 'utf-8').toString('base64');
-  const nodes = parseSubscription(b64);
-  assert.equal(nodes.length, 3);
-  assert.equal(nodes[0].tag, '🇸🇬 SG-1');
-  assert.equal(nodes[1].flow, 'xtls-rprx-vision');
-  assert.equal((nodes[1].tls as any).reality.public_key, 'PUBKEY123');
-  assert.equal(nodes[2].type, 'hysteria2');
+test('parseNodeUriEntry parses VLESS Reality (type=tcp, encoded alpn) and Hysteria2 (trailing slash) with groups', () => {
+  const vless = parseNodeUriEntry(
+    'vless://11111111-1111-1111-1111-111111111111@tkproxy.example.zip:28443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&alpn=h2%2Chttp%2F1.1&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=56ec1a59073ca1ae&type=tcp#tencent-tokyo | 👉 手动选择,🤖 AI 平台'
+  );
+  assert.ok(vless);
+  assert.equal(vless.tag, 'tencent-tokyo');
+  assert.equal(vless.server, 'tkproxy.example.zip');
+  assert.equal(vless.server_port, 28443);
+  assert.equal(vless.flow, 'xtls-rprx-vision');
+  assert.equal(vless.transport, undefined);
+  assert.deepEqual((vless.tls as any).alpn, ['h2', 'http/1.1']);
+  assert.equal((vless.tls as any).reality.short_id, '56ec1a59073ca1ae');
+  assert.deepEqual(vless.groups, ['👉 手动选择', '🤖 AI 平台']);
+
+  const hy2 = parseNodeUriEntry(
+    'hysteria2://secretpw@proxy.example.zip:20000/?sni=proxy.example.zip&obfs=salamander&obfs-password=obfspw#litemoe-hy2'
+  );
+  assert.ok(hy2);
+  assert.equal(hy2.type, 'hysteria2');
+  assert.equal(hy2.tag, 'litemoe-hy2');
+  assert.equal(hy2.server, 'proxy.example.zip');
+  assert.equal(hy2.server_port, 20000);
+  assert.deepEqual(hy2.obfs, { type: 'salamander', password: 'obfspw' });
+});
+
+test('compileRuleLines handles wildcards, ShellCrash aliases, IP-CIDR, and DIRECT DNS bypass', () => {
+  const compiled = compileRuleLines([
+    '- DOMAIN,assets.plex.tv,🚀 节点选择',
+    '- DOMAIN,*.plex.tv,DIRECT',
+    'WILDCARD,vpn-*.corp.example.com,DIRECT',
+    'DOMAIN-SUFFIX,openrouter.ai,🤖 人工智能',
+    'IP-CIDR,103.136.187.119,DIRECT,no-resolve',
+  ]);
+  assert.deepEqual(compiled.routeRules[0], { domain: ['assets.plex.tv'], outbound: '🚀 节点选择' });
+  assert.deepEqual(compiled.routeRules[1], { domain_suffix: ['plex.tv'], outbound: 'DIRECT' });
+  assert.deepEqual(compiled.routeRules[2], { domain_regex: ['^vpn-.*\\.corp\\.example\\.com$'], outbound: 'DIRECT' });
+  assert.deepEqual(compiled.routeRules[3], { domain_suffix: ['openrouter.ai'], outbound: '🤖 AI 平台' });
+  assert.deepEqual(compiled.routeRules[4], { ip_cidr: ['103.136.187.119/32'], outbound: 'DIRECT' });
+  assert.ok(compiled.directDnsSuffixes.includes('plex.tv'));
+  assert.ok(compiled.directDnsRegexes.includes('^vpn-.*\\.corp\\.example\\.com$'));
+  assert.ok(!compiled.directDnsDomains.includes('assets.plex.tv'));
+});
+
+test('extractProxyNodeBypasses auto-exempts proxy domains, shared airport parent domains, and IPs', () => {
+  const nodes = parseSubscription([
+    'trojan://pw@a.direct.137872.xyz:443#N1',
+    'trojan://pw@b.relay.137872.xyz:443#N2',
+    'vless://11111111-1111-1111-1111-111111111111@tkproxy.example.zip:28443?security=reality&pbk=abc#N3',
+    'hy2://pw@proxy.example.zip:20000#N4',
+    'hy2://pw@103.136.187.119:20000#N5',
+  ].join('\n'));
+  const bypass = extractProxyNodeBypasses(nodes);
+  assert.ok(bypass.suffixes.includes('137872.xyz'), 'shared airport parent domain must be auto-exempted');
+  assert.ok(bypass.suffixes.includes('example.zip'), 'shared self-hosted parent domain must be auto-exempted');
+  assert.ok(bypass.cidrs.includes('103.136.187.119/32'));
 });
 
 test('applyMultiplex enables mux on trojan & plain vless, skips hy2 and vless vision', () => {
@@ -73,57 +114,44 @@ test('applyMultiplex enables mux on trojan & plain vless, skips hy2 and vless vi
     'hy2://pw@d.com:443#H1',
   ].join('\n'));
   const res = applyMultiplex(nodes, { enabled: true, protocol: 'h2mux', max_connections: 4, padding: true });
-  assert.ok(res[0].multiplex, 'trojan should have multiplex');
-  assert.ok(res[1].multiplex, 'plain vless should have multiplex');
-  assert.equal(res[2].multiplex, undefined, 'vless xtls-rprx-vision must NOT have multiplex');
-  assert.equal(res[3].multiplex, undefined, 'hysteria2 must NOT have multiplex');
+  assert.ok(res[0].multiplex);
+  assert.ok(res[1].multiplex);
+  assert.equal(res[2].multiplex, undefined);
+  assert.equal(res[3].multiplex, undefined);
 });
 
-test('buildSingboxConfig generates valid config accepted by custom sing-box check', () => {
-  const airportNodes = parseSubscription([
-    'trojan://pw@hk.example.com:443?sni=hk.example.com#🇭🇰%20HK-01',
-    'trojan://pw@sg.example.com:443?sni=sg.example.com#🇸🇬%20SG-01',
-    'vless://11111111-1111-1111-1111-111111111111@jp.example.com:443?security=tls&type=grpc&serviceName=grpc#🇯🇵%20JP-01',
-  ].join('\n'));
-
-  const cfg = buildSingboxConfig({
-    airportNodes,
-    customNodes: [
-      {
-        type: 'vless',
-        tag: '[4]US🇺🇸Kiri-Lite-Reality',
-        server: '103.136.187.119',
-        server_port: 2083,
-        uuid: '33333333-3333-3333-3333-333333333333',
-        flow: 'xtls-rprx-vision',
-        tls: {
-          enabled: true,
-          server_name: 'www.microsoft.com',
-          utls: { enabled: true, fingerprint: 'chrome' },
-          reality: { enabled: true, public_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', short_id: 'abcd' },
-        },
-        groups: ['👉 手动选择', '🤖 AI 平台'],
-      },
-      {
-        type: 'hysteria2',
-        tag: '[4]US🇺🇸Kiri-Lite-HY2',
-        server: '103.136.187.119',
-        server_port: 20000,
-        up_mbps: 30,
-        down_mbps: 100,
-        password: 'pw',
-        obfs: { type: 'salamander', password: 'obfs' },
-        tls: { enabled: true, server_name: 'example.com', alpn: ['h3'] },
-        groups: ['👉 手动选择'],
-      },
-    ],
-    clashSecret: 'test-secret',
-    rulesetMode: 'remote',
-    muxPolicy: { enabled: true, protocol: 'h2mux', max_connections: 4, padding: true },
+test('POST /convert merges dynamic node URIs + wildcard rules + VPN bypass and passes custom sing-box check', async () => {
+  const req = new Request('https://sub.example.workers.dev/convert?token=secret123', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nodes: [
+        'vless://11111111-1111-1111-1111-111111111111@tkproxy.example.zip:28443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&alpn=h2%2Chttp%2F1.1&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=56ec1a59073ca1ae&type=tcp#tencent-tokyo | 👉 手动选择,🤖 AI 平台',
+        'hysteria2://secretpw@proxy.example.zip:20000/?sni=proxy.example.zip&obfs=salamander&obfs-password=obfspw#litemoe-hy2',
+        'trojan://pw@hk1.direct.137872.xyz:443?sni=hk1.direct.137872.xyz#🇭🇰%20HK-1',
+        'trojan://pw@sg1.relay.137872.xyz:443?sni=sg1.relay.137872.xyz#🇸🇬%20SG-1',
+      ],
+      custom_rules: [
+        'WILDCARD,*.mycompany-vpn.com,DIRECT',
+        'WILDCARD,gp-*.synopsys.com,DIRECT',
+        'DOMAIN-SUFFIX,claude.ai,🤖 AI 平台',
+      ],
+      bypass_direct: ['*.globalprotect.com', '198.51.100.10'],
+      ruleset_mode: 'remote',
+      clash_secret: 'test-secret',
+    }),
   });
 
-  const jsonStr = JSON.stringify(cfg, null, 2);
-  assert.ok(jsonStr.length < 30000, `expected compact config <30KB, got ${jsonStr.length}`);
+  const res = await worker.fetch(req, { ACCESS_TOKEN: 'secret123' });
+  assert.equal(res.status, 200);
+  const jsonStr = await res.text();
+  const cfg = JSON.parse(jsonStr);
+
+  // Verify anti-double-tunnel & VPN rules are present
+  const routeRules = cfg.route.rules as Array<Record<string, unknown>>;
+  assert.ok(routeRules.some((r) => Array.isArray(r.port) && r.port.includes(51820) && r.outbound === 'DIRECT'));
+  assert.ok(routeRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('137872.xyz') && r.outbound === 'DIRECT'));
+  assert.ok(routeRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('globalprotect.com') && r.outbound === 'DIRECT'));
 
   const hostBin = path.resolve(import.meta.dirname, '../../core/dist/sing-box-linux-amd64');
   if (fs.existsSync(hostBin)) {

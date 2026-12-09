@@ -29,7 +29,10 @@ CN_IP_BYPASS="${CN_IP_BYPASS:-1}"
 
 BYPASS_MAC_FILE="$BASE_DIR/etc/bypass.mac"
 BYPASS_IP_FILE="$BASE_DIR/etc/bypass.ip"
+VPN_BYPASS_FILE="$BASE_DIR/etc/vpn_bypass.conf"
+CUSTOM_RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
 CN_IP_FILE="$BASE_DIR/data/cn_ip.txt"
+VPN_PORTS="500,1194,1701,1723,4500,41641,51820"
 
 SET_DIRECT="mi_direct_ip"
 SET_BMAC="mi_bypass_mac"
@@ -53,6 +56,21 @@ load_ipsets() {
         done
         if [ "$CN_IP_BYPASS" = "1" ] && [ -s "$CN_IP_FILE" ]; then
             awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ { printf "add %s %s\n", set, $1 }' set="$SET_DIRECT" "$CN_IP_FILE"
+        fi
+        # 加载 vpn_bypass.conf 中的纯 IP/CIDR（VPN 网关 / 自建梯子 IP 直接内核 O(1) 绕过）
+        if [ -s "$VPN_BYPASS_FILE" ]; then
+            awk '{ gsub(/#.*/, ""); gsub(/[[:space:]]/, ""); if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) printf "add %s %s\n", set, $0 }' \
+                set="$SET_DIRECT" "$VPN_BYPASS_FILE"
+        fi
+        # 加载 custom_rules.conf 中目标为 DIRECT 的 IP-CIDR 规则
+        if [ -s "$CUSTOM_RULES_FILE" ]; then
+            awk -F',' '{
+                gsub(/#.*/, ""); gsub(/[[:space:]]/, "");
+                t = toupper($1); v = $2; out = $3;
+                if ((t == "IP-CIDR" || t == "IP") && (out == "DIRECT" || out == "🎯全球直连") && v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) {
+                    printf "add %s %s\n", set, v
+                }
+            }' set="$SET_DIRECT" "$CUSTOM_RULES_FILE"
         fi
     } | ipset restore -! 2>/dev/null
 
@@ -166,9 +184,10 @@ fw_start() {
     iptables -t nat -A mi_sb_tcp_fake -m set --match-set "$SET_BIP" src -j RETURN
     iptables -t nat -A mi_sb_tcp_fake -s "$LAN_SUBNET" -p tcp -j REDIRECT --to-ports "$REDIR_PORT"
 
-    # -------- 3. TCP 普通流量链（5 条 O(1) 规则替代原 22 条线性规则） --------
+    # -------- 3. TCP 普通流量链（O(1) 查表 + 放行标准 VPN 端口） --------
     iptables -t nat -N mi_sb_tcp
     iptables -t nat -A mi_sb_tcp -m mark --mark "$ROUTING_MARK" -j RETURN
+    iptables -t nat -A mi_sb_tcp -p tcp -m multiport --dports "$VPN_PORTS" -j RETURN
     iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_DIRECT" dst -j RETURN
     iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_BMAC" src -j RETURN
     iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_BIP" src -j RETURN
@@ -197,11 +216,12 @@ fw_start() {
     iptables -t mangle -A mi_sb_udp_fake -s "$LAN_SUBNET" -p udp -j CONNMARK --set-mark "$TPROXY_MARK"
     iptables -t mangle -A mi_sb_udp_fake -s "$LAN_SUBNET" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
 
-    # 4b. UDP 常用端口链（CONNMARK 首包分类，后续包 1 条规则直通！）
+    # 4b. UDP 常用端口链（CONNMARK 首包分类，放行 WireGuard/IPsec/OpenVPN 端口，后续包 1 条规则直通！）
     iptables -t mangle -N mi_sb_udp
     iptables -t mangle -A mi_sb_udp -m connmark --mark "$TPROXY_MARK" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
     iptables -t mangle -A mi_sb_udp -m connmark --mark "$BYPASS_CMARK" -j RETURN
     iptables -t mangle -A mi_sb_udp -p udp --dport 53 -j RETURN
+    iptables -t mangle -A mi_sb_udp -p udp -m multiport --dports "$VPN_PORTS" -j CONNMARK --set-mark "$BYPASS_CMARK"
     iptables -t mangle -A mi_sb_udp -m mark --mark "$ROUTING_MARK" -j RETURN
     iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_DIRECT" dst -j CONNMARK --set-mark "$BYPASS_CMARK"
     iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_BMAC" src -j CONNMARK --set-mark "$BYPASS_CMARK"

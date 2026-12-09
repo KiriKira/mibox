@@ -1,0 +1,258 @@
+import type { SingboxOutbound } from './parser.ts';
+
+export interface CompiledRuleResult {
+  routeRules: Record<string, unknown>[];
+  directDnsDomains: string[];
+  directDnsSuffixes: string[];
+  directDnsRegexes: string[];
+  directIps: string[];
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Convert a wildcard pattern like `*.plex.tv`, `+.kiri.homes`, `time.*.com`, `vpn-*.corp.com`
+ * into the most efficient sing-box matcher:
+ *   - `*.example.com` or `+.example.com` -> domain_suffix: "example.com" (fast trie lookup!)
+ *   - complex wildcards like `time.*.com` -> domain_regex: "^time\\.[^.]+\\.com$"
+ *   - plain domain `example.com` -> domain: "example.com"
+ */
+export function classifyDomainPattern(raw: string): {
+  kind: 'domain' | 'domain_suffix' | 'domain_regex';
+  value: string;
+} | null {
+  const s = raw.trim().toLowerCase().replace(/\.$/, '');
+  if (!s || s === '*') return null;
+
+  // Leading `*.` or `+.` with no other wildcard -> fast domain_suffix!
+  if ((s.startsWith('*.') || s.startsWith('+.')) && !s.slice(2).includes('*')) {
+    const suffix = s.slice(2);
+    if (!suffix) return null;
+    return { kind: 'domain_suffix', value: suffix };
+  }
+
+  // Wildcard elsewhere (e.g. `time.*.com`, `*.stun.*.*`, `vpn-*.synopsys.com`) -> regex
+  if (s.includes('*')) {
+    const parts = s.split('*').map(escapeRegex);
+    return { kind: 'domain_regex', value: `^${parts.join('.*')}$` };
+  }
+
+  return { kind: 'domain', value: s };
+}
+
+function isIPv4(s: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(s);
+}
+
+function isIPv6(s: string): boolean {
+  return s.includes(':') && /^[0-9a-fA-F:]+(\/\d{1,3})?$/.test(s);
+}
+
+function normalizeCidr(raw: string): string {
+  const s = raw.trim();
+  if (s.includes('/')) return s;
+  if (s.includes(':')) return `${s}/128`;
+  return `${s}/32`;
+}
+
+/** Normalize legacy ShellCrash group names to current policy groups */
+function normalizeTargetOutbound(target: string): string {
+  const t = target.trim();
+  if (t === '🤖 人工智能') return '🤖 AI 平台';
+  return t;
+}
+
+/**
+ * Parse Clash / ShellCrash / wildcard rule lines into ordered sing-box route rules
+ * AND automatically extract DIRECT domain/IP rules for FakeIP DNS bypass!
+ *
+ * Supported formats (one per line, leading `- ` optional):
+ *   DOMAIN,assets.plex.tv,🚀 节点选择
+ *   DOMAIN,*.plex.tv,DIRECT               (auto-upgrades wildcard!)
+ *   WILDCARD,vpn-*.synopsys.com,DIRECT
+ *   DOMAIN-SUFFIX,cmbchina.com,DIRECT
+ *   DOMAIN-KEYWORD,gov.hk,🇭🇰 香港节点
+ *   DOMAIN-REGEX,^time\..*\.com$,DIRECT
+ *   IP-CIDR,103.136.187.119/32,DIRECT[,no-resolve]
+ *   IP-CIDR6,240e::/32,DIRECT
+ */
+export function compileRuleLines(lines: string[]): CompiledRuleResult {
+  const routeRules: Record<string, unknown>[] = [];
+  const directDnsDomains = new Set<string>();
+  const directDnsSuffixes = new Set<string>();
+  const directDnsRegexes = new Set<string>();
+  const directIps = new Set<string>();
+  const seen = new Set<string>();
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/#.*$/, '').trim().replace(/^-\s*/, '').trim();
+    if (!line) continue;
+
+    const parts = line.split(',').map((p) => p.trim());
+    if (parts.length < 3) continue;
+
+    const type = parts[0].toUpperCase();
+    const value = parts[1];
+    const outbound = normalizeTargetOutbound(parts[2]);
+    if (!value || !outbound) continue;
+
+    const dedupeKey = `${type}|${value.toLowerCase()}|${outbound}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const isDirect = outbound === 'DIRECT' || outbound === '🎯 全球直连';
+
+    if (type === 'DOMAIN' || type === 'WILDCARD' || type === 'DOMAIN-WILDCARD') {
+      const classified = classifyDomainPattern(value);
+      if (!classified) continue;
+      routeRules.push({ [classified.kind]: [classified.value], outbound });
+      if (isDirect) {
+        if (classified.kind === 'domain') directDnsDomains.add(classified.value);
+        else if (classified.kind === 'domain_suffix') directDnsSuffixes.add(classified.value);
+        else directDnsRegexes.add(classified.value);
+      }
+      continue;
+    }
+
+    if (type === 'DOMAIN-SUFFIX') {
+      const clean = value.toLowerCase().replace(/^(\*\.|\+\.|\.)/, '').replace(/\.$/, '');
+      if (!clean) continue;
+      routeRules.push({ domain_suffix: [clean], outbound });
+      if (isDirect) directDnsSuffixes.add(clean);
+      continue;
+    }
+
+    if (type === 'DOMAIN-KEYWORD') {
+      const clean = value.toLowerCase();
+      if (!clean) continue;
+      routeRules.push({ domain_keyword: [clean], outbound });
+      continue;
+    }
+
+    if (type === 'DOMAIN-REGEX') {
+      routeRules.push({ domain_regex: [value], outbound });
+      if (isDirect) directDnsRegexes.add(value);
+      continue;
+    }
+
+    if (type === 'IP-CIDR' || type === 'IP-CIDR6' || type === 'IP') {
+      if (!isIPv4(value) && !isIPv6(value)) continue;
+      const cidr = normalizeCidr(value);
+      routeRules.push({ ip_cidr: [cidr], outbound });
+      if (isDirect) directIps.add(cidr);
+      continue;
+    }
+  }
+
+  return {
+    routeRules,
+    directDnsDomains: [...directDnsDomains],
+    directDnsSuffixes: [...directDnsSuffixes],
+    directDnsRegexes: [...directDnsRegexes],
+    directIps: [...directIps],
+  };
+}
+
+/**
+ * Compile bypass entries (VPN gateways like GlobalProtect/GlobalConnect, WireGuard endpoints,
+ * extra proxy domains/IPs, homelab wildcards) into DNS direct + Route DIRECT matchers.
+ *
+ * Accepts bare domains (`synopsys.com`), wildcards (`*.kiri.homes`, `vpn-*.corp.com`),
+ * or IP/CIDRs (`103.136.187.119`, `10.0.0.0/8`).
+ */
+export function compileDirectBypassEntries(entries: string[]): {
+  domains: string[];
+  suffixes: string[];
+  regexes: string[];
+  cidrs: string[];
+} {
+  const domains = new Set<string>();
+  const suffixes = new Set<string>();
+  const regexes = new Set<string>();
+  const cidrs = new Set<string>();
+
+  for (const raw of entries) {
+    const clean = raw.replace(/#.*$/, '').trim();
+    if (!clean) continue;
+
+    if (isIPv4(clean) || isIPv6(clean)) {
+      cidrs.add(normalizeCidr(clean));
+      continue;
+    }
+    const c = classifyDomainPattern(clean);
+    if (!c) continue;
+    if (c.kind === 'domain') domains.add(c.value);
+    else if (c.kind === 'domain_suffix') suffixes.add(c.value);
+    else regexes.add(c.value);
+  }
+
+  return {
+    domains: [...domains],
+    suffixes: [...suffixes],
+    regexes: [...regexes],
+    cidrs: [...cidrs],
+  };
+}
+
+/**
+ * Extract all proxy server domains, shared relay parent suffixes, and server IPs
+ * from configured outbounds to prevent double-tunneling (e.g. when a phone runs
+ * its own proxy client to the same airport or self-hosted VPS).
+ */
+export function extractProxyNodeBypasses(outbounds: SingboxOutbound[]): {
+  domains: string[];
+  suffixes: string[];
+  cidrs: string[];
+} {
+  const domains = new Set<string>();
+  const cidrs = new Set<string>();
+  const parentCounts = new Map<string, number>();
+
+  for (const ob of outbounds) {
+    const srv = typeof ob.server === 'string' ? ob.server.trim().toLowerCase() : '';
+    if (!srv) continue;
+    if (isIPv4(srv) || isIPv6(srv)) {
+      cidrs.add(normalizeCidr(srv));
+      continue;
+    }
+    domains.add(srv);
+
+    // Track shared parent domains (e.g. `foo.direct.137872.xyz` -> `137872.xyz`)
+    // Only auto-promote a parent suffix when >= 2 proxy nodes share it AND it's not a huge public cloud/CDN suffix
+    const labels = srv.split('.').filter(Boolean);
+    if (labels.length >= 3) {
+      const root2 = labels.slice(-2).join('.');
+      const publicShared = new Set([
+        'cloudflare.com', 'cloudfront.net', 'amazonaws.com', 'googleapis.com',
+        'azure.com', 'microsoft.com', 'github.io', 'pages.dev', 'workers.dev',
+        'com.cn', 'net.cn', 'org.cn', 'co.jp', 'co.uk',
+      ]);
+      if (!publicShared.has(root2)) {
+        parentCounts.set(root2, (parentCounts.get(root2) || 0) + 1);
+      }
+    }
+  }
+
+  const suffixes = new Set<string>();
+  for (const [parent, count] of parentCounts.entries()) {
+    if (count >= 2) {
+      suffixes.add(parent);
+    }
+  }
+
+  // Remove exact domains already covered by an auto-promoted suffix
+  const filteredDomains = [...domains].filter((d) => {
+    for (const s of suffixes) {
+      if (d === s || d.endsWith(`.${s}`)) return false;
+    }
+    return true;
+  });
+
+  return {
+    domains: filteredDomains,
+    suffixes: [...suffixes],
+    cidrs: [...cidrs],
+  };
+}

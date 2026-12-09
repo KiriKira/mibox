@@ -1,0 +1,21 @@
+# /data/other/mi-singbox/etc/vpn_bypass.conf
+# 防双重代理（手机/电脑自开梯子所连节点域名/IP）与 VPN 网关放行（GlobalConnect/GlobalProtect/WireGuard 等）
+# 每行一条：支持通配符（*.example.com / gp-*.corp.com）、精确域名、IP/CIDR
+# 效果：
+#   1. DNS 直连解析（绕过 FakeIP，返回真实 IP，保证 VPN 客户端与手机梯子握手正常）
+#   2. sing-box 路由最高优先级 DIRECT
+#   3. 纯 IP/CIDR 还会直接写入内核 O(1) ipset mi_direct_ip，完全不进 sing-box
+# 注：订阅与自建节点本身的 server 域名/共享机场父域名已由 Worker 自动放行，无需重复手填。
+
+# Homelab / 自建域
+*.kiri.homes
+*.openkiri.zip
+
+# 公司 VPN（GlobalProtect / GlobalConnect 等 443 端口 SSL VPN）
+*.synopsys.com
+*.globalprotect.com
+*.paloaltonetworks.com
+
+# 自建 VPS IP
+103.136.187.119/32
+43.167.28.186/32

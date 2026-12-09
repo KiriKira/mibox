@@ -6,7 +6,15 @@ set -e
 
 BASE_DIR="/data/other/mi-singbox"
 
-echo "==> 1. 赋予脚本与内核可执行权限..."
+echo "==> 1. 赋予脚本与内核可执行权限并初始化默认配置（不覆盖已有文件）..."
+mkdir -p "$BASE_DIR/etc" "$BASE_DIR/data" "$BASE_DIR/ruleset"
+[ -f "$BASE_DIR/etc/env.conf" ] || cp -f "$BASE_DIR/etc/env.conf.example" "$BASE_DIR/etc/env.conf"
+[ -f "$BASE_DIR/etc/custom_rules.conf" ] || cp -f "$BASE_DIR/etc/custom_rules.conf.default" "$BASE_DIR/etc/custom_rules.conf"
+[ -f "$BASE_DIR/etc/vpn_bypass.conf" ] || cp -f "$BASE_DIR/etc/vpn_bypass.conf.default" "$BASE_DIR/etc/vpn_bypass.conf"
+[ -f "$BASE_DIR/etc/sources.conf" ] || cp -f "$BASE_DIR/etc/sources.conf.example" "$BASE_DIR/etc/sources.conf"
+[ -f "$BASE_DIR/etc/bypass.mac" ] || cp -f /data/other/ShellCrash/configs/mac "$BASE_DIR/etc/bypass.mac" 2>/dev/null || touch "$BASE_DIR/etc/bypass.mac"
+[ -f "$BASE_DIR/etc/bypass.ip" ] || cp -f /data/other/ShellCrash/configs/ip_filter "$BASE_DIR/etc/bypass.ip" 2>/dev/null || touch "$BASE_DIR/etc/bypass.ip"
+[ -s "$BASE_DIR/data/cn_ip.txt" ] || cp -f /data/other/ShellCrash/cn_ip.txt "$BASE_DIR/data/cn_ip.txt" 2>/dev/null || true
 chmod +x "$BASE_DIR/bin/sing-box" \
          "$BASE_DIR/init.d-mi-singbox" \
          "$BASE_DIR/scripts/fw.sh" \

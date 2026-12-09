@@ -1,5 +1,11 @@
 import { buildSingboxConfig } from './builder.ts';
-import { parseSubscription, type CustomNodeInput, type MuxPolicy, type SingboxOutbound } from './parser.ts';
+import {
+  parseNodeUriEntry,
+  parseSubscription,
+  type CustomNodeInput,
+  type MuxPolicy,
+  type SingboxOutbound,
+} from './parser.ts';
 
 export interface Env {
   ACCESS_TOKEN: string;
@@ -11,6 +17,25 @@ export interface Env {
   RULESET_BASE_URL?: string;
   CLIENT_SUBNET?: string;
   CN_IP_URL?: string;
+}
+
+interface ConvertRequestBody {
+  /** One or more subscription URLs (Clash YAML or Base64 URI) */
+  subscriptions?: string[];
+  /** Self-hosted node URIs (`vless://...`, `hysteria2://...`, `trojan://...`, with optional ` | Group1,Group2`) or JSON outbound objects */
+  nodes?: Array<string | CustomNodeInput>;
+  /** Optional map of node tag -> policy groups */
+  node_groups?: Record<string, string[]>;
+  /** Clash / ShellCrash / wildcard rule lines (`WILDCARD,*.plex.tv,DIRECT`, `IP-CIDR,...`) */
+  custom_rules?: string[];
+  /** Extra VPN gateways, proxy server domains/IPs, or homelab wildcards to bypass FakeIP & route DIRECT */
+  bypass_direct?: string[];
+  /** If false, only use custom_rules without built-in default rules */
+  include_default_rules?: boolean;
+  clash_secret?: string;
+  ruleset_mode?: 'local' | 'remote';
+  mux?: MuxPolicy;
+  stats_enabled?: boolean;
 }
 
 function checkAuth(request: Request, env: Env): boolean {
@@ -32,9 +57,19 @@ function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
   }
 }
 
-async function fetchUpstreamNodes(urlsRaw: string): Promise<{ nodes: SingboxOutbound[]; errors: string[] }> {
-  const urls = urlsRaw
-    .split(/[\n,]/)
+function splitMulti(values: string[]): string[] {
+  const out: string[] = [];
+  for (const v of values) {
+    for (const part of v.split(/[\n|]/)) {
+      const s = part.trim();
+      if (s) out.push(s);
+    }
+  }
+  return out;
+}
+
+async function fetchUpstreamNodes(urls: string[]): Promise<{ nodes: SingboxOutbound[]; errors: string[] }> {
+  const validUrls = urls
     .map((s) => s.trim())
     .filter((s) => s.startsWith('http://') || s.startsWith('https://'));
 
@@ -42,7 +77,7 @@ async function fetchUpstreamNodes(urlsRaw: string): Promise<{ nodes: SingboxOutb
   const errors: string[] = [];
 
   await Promise.all(
-    urls.map(async (u) => {
+    validUrls.map(async (u) => {
       try {
         const res = await fetch(u, {
           headers: {
@@ -66,12 +101,37 @@ async function fetchUpstreamNodes(urlsRaw: string): Promise<{ nodes: SingboxOutb
   return { nodes, errors };
 }
 
+function parseCustomNodeList(
+  entries: Array<string | CustomNodeInput>,
+  nodeGroups?: Record<string, string[]>
+): CustomNodeInput[] {
+  const result: CustomNodeInput[] = [];
+  for (const item of entries) {
+    if (typeof item === 'string') {
+      const parsed = parseNodeUriEntry(item);
+      if (parsed) {
+        if (nodeGroups && nodeGroups[parsed.tag]) {
+          parsed.groups = nodeGroups[parsed.tag];
+        }
+        result.push(parsed);
+      }
+    } else if (item && typeof item === 'object' && item.type && item.tag) {
+      const merged: CustomNodeInput = { ...item };
+      if (nodeGroups && nodeGroups[merged.tag]) {
+        merged.groups = nodeGroups[merged.tag];
+      }
+      result.push(merged);
+    }
+  }
+  return result;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
-      return Response.json({ ok: true, service: 'mi-singbox-sub' });
+      return Response.json({ ok: true, service: 'mi-singbox-sub', supports: ['GET /', 'POST /convert', 'GET /cn_ip'] });
     }
 
     if (!checkAuth(request, env)) {
@@ -95,40 +155,106 @@ export default {
       });
     }
 
-    if (url.pathname === '/' || url.pathname === '/config' || url.pathname === '/config.json') {
-      const { nodes: airportNodes, errors } = await fetchUpstreamNodes(env.SUB_URLS || '');
-      const customNodes = safeJsonParse<CustomNodeInput[]>(env.CUSTOM_NODES_JSON, []);
-      const muxPolicy = safeJsonParse<MuxPolicy | undefined>(env.MUX_CONFIG_JSON, undefined);
-      const extraRules = safeJsonParse<Record<string, unknown>[]>(env.EXTRA_RULES_JSON, []);
+    if (url.pathname === '/' || url.pathname === '/convert' || url.pathname === '/config' || url.pathname === '/config.json') {
+      let reqBody: ConvertRequestBody = {};
+      if (request.method === 'POST') {
+        try {
+          reqBody = (await request.json()) as ConvertRequestBody;
+        } catch {
+          return Response.json({ error: 'invalid JSON body' }, { status: 400 });
+        }
+      }
+
+      // Collect subscription URLs: POST body -> GET ?url= (repeatable or |-separated) -> env.SUB_URLS fallback
+      const queryUrls = splitMulti(url.searchParams.getAll('url'));
+      const envUrls = (env.SUB_URLS || '')
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const subUrls =
+        reqBody.subscriptions && reqBody.subscriptions.length > 0
+          ? reqBody.subscriptions
+          : queryUrls.length > 0
+          ? queryUrls
+          : envUrls;
+
+      // Collect self-hosted node URIs / objects: POST body -> GET ?node= / ?nodes_b64= -> env.CUSTOM_NODES_JSON fallback
+      const queryNodes: string[] = [...url.searchParams.getAll('node')];
+      const nodesB64 = url.searchParams.get('nodes_b64');
+      if (nodesB64) {
+        try {
+          const decoded = atob(nodesB64.replace(/-/g, '+').replace(/_/g, '/'));
+          queryNodes.push(...decoded.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+        } catch {
+          // ignore malformed base64
+        }
+      }
+      const envCustomNodes = safeJsonParse<CustomNodeInput[]>(env.CUSTOM_NODES_JSON, []);
+      const rawCustomEntries: Array<string | CustomNodeInput> =
+        reqBody.nodes && reqBody.nodes.length > 0
+          ? reqBody.nodes
+          : queryNodes.length > 0
+          ? queryNodes
+          : envCustomNodes;
+
+      // Some callers may pass node URIs inside `subscriptions` or `url` — separate http(s) vs proxy URIs gracefully!
+      const httpSubUrls: string[] = [];
+      const mixedNodeEntries: Array<string | CustomNodeInput> = [...rawCustomEntries];
+      for (const s of subUrls) {
+        const t = s.trim();
+        if (/^(vless|trojan|hysteria2|hy2):\/\//i.test(t)) {
+          mixedNodeEntries.push(t);
+        } else if (t.startsWith('http://') || t.startsWith('https://')) {
+          httpSubUrls.push(t);
+        }
+      }
+
+      const { nodes: airportNodes, errors } = await fetchUpstreamNodes(httpSubUrls);
+      const customNodes = parseCustomNodeList(mixedNodeEntries, reqBody.node_groups);
 
       if (airportNodes.length === 0 && customNodes.length === 0) {
         return Response.json(
-          { error: 'no valid nodes parsed from SUB_URLS or CUSTOM_NODES_JSON', upstream_errors: errors },
+          { error: 'no valid nodes parsed from subscriptions or nodes', upstream_errors: errors },
           { status: 502 }
         );
       }
 
-      // Optional query override: ?mux=1 or ?mux=0
+      const defaultMux = safeJsonParse<MuxPolicy | undefined>(env.MUX_CONFIG_JSON, undefined);
       const muxQuery = url.searchParams.get('mux');
-      const effectiveMux: MuxPolicy | undefined =
-        muxQuery === '1'
-          ? { protocol: 'h2mux', max_connections: 4, padding: true, apply_to: ['trojan', 'vless'], ...muxPolicy, enabled: true }
-          : muxQuery === '0'
-          ? { ...muxPolicy, enabled: false }
-          : muxPolicy;
+      const effectiveMux: MuxPolicy | undefined = reqBody.mux
+        ? reqBody.mux
+        : muxQuery === '1'
+        ? { protocol: 'h2mux', max_connections: 4, padding: true, apply_to: ['trojan', 'vless'], ...defaultMux, enabled: true }
+        : muxQuery === '0'
+        ? { ...defaultMux, enabled: false }
+        : defaultMux;
 
       const rulesParam = url.searchParams.get('rules');
-      const rulesetMode = rulesParam === 'remote' ? 'remote' : 'local';
+      const rulesetMode = reqBody.ruleset_mode || (rulesParam === 'remote' ? 'remote' : 'local');
+      const extraRules = safeJsonParse<Record<string, unknown>[]>(env.EXTRA_RULES_JSON, []);
+      const customRuleLines = [
+        ...(reqBody.custom_rules || []),
+        ...url.searchParams.getAll('rule'),
+      ];
+      const directBypassEntries = [
+        ...(reqBody.bypass_direct || []),
+        ...url.searchParams.getAll('bypass'),
+      ];
 
       const config = buildSingboxConfig({
         airportNodes,
         customNodes,
-        clashSecret: env.CLASH_SECRET || '',
+        clashSecret: reqBody.clash_secret ?? env.CLASH_SECRET ?? '',
         rulesetBaseUrl: env.RULESET_BASE_URL,
         rulesetMode,
         clientSubnet: env.CLIENT_SUBNET,
         muxPolicy: effectiveMux,
+        customRuleLines,
         extraRules,
+        directBypassEntries,
+        includeDefaultRules: reqBody.include_default_rules,
+        statsEnabled: reqBody.stats_enabled,
       });
 
       return new Response(JSON.stringify(config, null, 2), {

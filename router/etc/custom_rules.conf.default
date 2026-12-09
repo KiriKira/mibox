@@ -1,0 +1,45 @@
+# /data/other/mi-singbox/etc/custom_rules.conf
+# 自定义分流规则（由原 ShellCrash yamls/rules.yaml 完整迁移并修正通配符/分组名）
+# 格式: 类型,匹配值,目标策略组(或 DIRECT / REJECT)
+# 支持类型:
+#   WILDCARD       通配符域名，如 *.plex.tv 或 gp-*.company.com
+#   DOMAIN         精确域名，如 assets.plex.tv
+#   DOMAIN-SUFFIX  域名后缀，如 openrouter.ai
+#   DOMAIN-KEYWORD 域名关键字，如 gov.hk
+#   IP-CIDR        IP 或网段，如 103.136.187.119/32
+# 注：凡目标是 DIRECT 的域名规则会自动加入 dns_direct（不走 FakeIP），IP 规则会自动加入内核 ipset 直连！
+
+DOMAIN-SUFFIX,cmbchina.com,DIRECT
+DOMAIN-SUFFIX,cmbchina.cn,DIRECT
+DOMAIN-SUFFIX,cmbimg.com,DIRECT
+DOMAIN-SUFFIX,lianjia.com,DIRECT
+DOMAIN-SUFFIX,ziroom.com,DIRECT
+DOMAIN-SUFFIX,ke.com,DIRECT
+DOMAIN-SUFFIX,ljcdn.com,DIRECT
+DOMAIN-SUFFIX,95516.com,DIRECT
+DOMAIN-SUFFIX,ks-live.com,DIRECT
+DOMAIN-SUFFIX,aisee.tv,DIRECT
+DOMAIN-SUFFIX,gitv.tv,DIRECT
+DOMAIN-SUFFIX,agoda.com,DIRECT
+DOMAIN-SUFFIX,deepseek.com,DIRECT
+DOMAIN-KEYWORD,pikpak,DIRECT
+DOMAIN,assets.plex.tv,🚀 节点选择
+WILDCARD,*.plex.tv,DIRECT
+DOMAIN,plex.tv,DIRECT
+DOMAIN-SUFFIX,us-east-1.amazonaws.com,DIRECT
+DOMAIN-SUFFIX,synopsys.com,DIRECT
+DOMAIN-SUFFIX,openkiri.zip,DIRECT
+DOMAIN-SUFFIX,nuget.org,🚀 节点选择
+DOMAIN-SUFFIX,jpopsuki.eu,🚀 节点选择
+DOMAIN-SUFFIX,githu.com,🚀 节点选择
+DOMAIN-SUFFIX,tarolink.top,🚀 节点选择
+DOMAIN-SUFFIX,mistral.ai,🚀 节点选择
+DOMAIN-SUFFIX,openrouter.ai,🤖 AI 平台
+DOMAIN-SUFFIX,notebooklm.google,🤖 AI 平台
+DOMAIN-SUFFIX,opencode.ai,🤖 AI 平台
+DOMAIN-SUFFIX,nousresearch.com,🤖 AI 平台
+DOMAIN-SUFFIX,javdb.com,🇭🇰 香港节点
+DOMAIN-SUFFIX,jdbstatic.com,🇭🇰 香港节点
+DOMAIN-KEYWORD,gov.hk,🇭🇰 香港节点
+IP-CIDR,103.136.187.119/32,DIRECT
+IP-CIDR,43.167.28.186/32,DIRECT

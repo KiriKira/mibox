@@ -47,7 +47,7 @@ cp -rf "$REPO_DIR/webui/dist/"* "$STAGE_DIR/mi-singbox/ui/"
 cp -f "$REPO_DIR/router/scripts/"* "$STAGE_DIR/mi-singbox/scripts/"
 cp -f "$REPO_DIR/router/init.d-mi-singbox" "$STAGE_DIR/mi-singbox/init.d-mi-singbox"
 cp -f "$REPO_DIR/router/setup-local.sh" "$STAGE_DIR/mi-singbox/setup-local.sh"
-cp -f "$REPO_DIR/router/etc/env.conf.example" "$STAGE_DIR/mi-singbox/etc/env.conf.example"
+cp -f "$REPO_DIR/router/etc/"* "$STAGE_DIR/mi-singbox/etc/"
 cp -f "$REPO_DIR/router/mi-singbox-boot.sh" "$STAGE_DIR/mi-singbox-boot.sh"
 
 tar -C "$STAGE_DIR" -czf - mi-singbox mi-singbox-boot.sh | \
@@ -64,7 +64,7 @@ tar -C "$STAGE_DIR" -czf - mi-singbox mi-singbox-boot.sh | \
     cp -f /tmp/mi-stage/mi-singbox/scripts/* ${BASE_DIR}/scripts/
     cp -f /tmp/mi-stage/mi-singbox/init.d-mi-singbox ${BASE_DIR}/init.d-mi-singbox
     cp -f /tmp/mi-stage/mi-singbox/setup-local.sh ${BASE_DIR}/setup-local.sh
-    [ -f ${BASE_DIR}/etc/env.conf ] || cp -f /tmp/mi-stage/mi-singbox/etc/env.conf.example ${BASE_DIR}/etc/env.conf
+    cp -f /tmp/mi-stage/mi-singbox/etc/* ${BASE_DIR}/etc/
     rm -rf /tmp/mi-stage
     sh ${BASE_DIR}/setup-local.sh
   "

@@ -1,0 +1,11 @@
+# /data/other/mi-singbox/etc/sources.conf
+# 订阅链接与自建节点清单（可通过 mibox TUI 随时增删，无需重新部署 Cloudflare Worker！）
+# 每行一条：
+#   - 机场订阅 URL：https://...（支持多个，自动合并）
+#   - 自建节点 URI：vless://... / hysteria2://... / trojan://...
+#   - 自建节点可在末尾用 ` | 分组1,分组2` 指定挂载到哪些策略组（默认挂载到 👉 手动选择）
+#
+# 示例：
+# https://example.com/link/your-token?clash=1
+# vless://<UUID>@tkproxy.example.zip:28443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&alpn=h2%2Chttp%2F1.1&fp=chrome&pbk=<PUBKEY>&sid=<SID>&type=tcp#tencent-tokyo | 👉 手动选择,🤖 AI 平台
+# hysteria2://<PASSWORD>@proxy.example.zip:20000/?sni=proxy.example.zip&obfs=salamander&obfs-password=<OBFS>#litemoe-hy2 | 👉 手动选择

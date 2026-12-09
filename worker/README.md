@@ -1,74 +1,79 @@
-# mi-singbox Cloudflare Worker 订阅转换服务
+# mi-singbox Cloudflare Worker 动态订阅转换服务
 
-将机场订阅（Clash YAML 或 Base64 URI）与自建节点、自定义分流规则、`.srs` 二进制规则集、多路复用（Multiplex）策略合并，直接输出适配小米 BE6500 Pro 精简版 `mi-singbox` v1.14.8 的完整配置文件（仅 ~15-30 KB）。
+支持**通过请求参数动态传入多个机场订阅 URL + 任意数量自建节点 URI（`vless://` / `hysteria2://` / `trojan://`）+ 自定义分流规则（支持通配符 `*.foo.com`、`vpn-*.corp.com`、域名、IP/CIDR）+ VPN / 防双重隧道直连放行**，输出适配小米 BE6500 Pro `mi-singbox v1.14.8-mi` 的极简配置。
 
-## 接口说明
+> 这样后续你在路由器上直接用 **`mibox` TUI** 增删订阅链接、自建节点、自定义规则或 VPN 放行域名，**完全无需重新部署 Worker**！
 
-- `GET /health` — 健康检查（免鉴权）
-- `GET /?token=<ACCESS_TOKEN>` 或 `GET /config?token=<ACCESS_TOKEN>` — 输出完整 sing-box JSON 配置
-  - 可选查询参数：`&mux=1` 临时开启多路复用，`&mux=0` 临时关闭
-  - 也支持请求头 `Authorization: Bearer <ACCESS_TOKEN>`
-- `GET /cn_ip?token=<ACCESS_TOKEN>` — 返回最新国内 IPv4 CIDR 列表，供路由器刷新 `ipset cn_ip`
+---
 
-## 部署步骤（交给 Hermes / Wrangler）
+## API 说明
+
+鉴权方式：请求头 `Authorization: Bearer <ACCESS_TOKEN>` 或 URL 参数 `?token=<ACCESS_TOKEN>`。
+
+### 1. `POST /convert`（路由器 `mibox` / `update.sh` 默认使用，无 URL 长度限制）
+```json
+{
+  "subscriptions": [
+    "https://example.com/sub1?clash=1",
+    "https://example.com/sub2"
+  ],
+  "nodes": [
+    "vless://<UUID>@tkproxy.example.zip:28443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&alpn=h2%2Chttp%2F1.1&fp=chrome&pbk=<PUBKEY>&sid=<SID>&type=tcp#tencent-tokyo | 👉 手动选择,🤖 AI 平台",
+    "hysteria2://<PASS>@proxy.example.zip:20000/?sni=proxy.example.zip&obfs=salamander&obfs-password=<OBFS>#litemoe-hy2"
+  ],
+  "custom_rules": [
+    "DOMAIN,assets.plex.tv,🚀 节点选择",
+    "WILDCARD,*.plex.tv,DIRECT",
+    "WILDCARD,gp-*.synopsys.com,DIRECT",
+    "IP-CIDR,103.136.187.119/32,DIRECT"
+  ],
+  "bypass_direct": [
+    "*.kiri.homes",
+    "*.globalprotect.com"
+  ],
+  "include_default_rules": false,
+  "clash_secret": "<OPTIONAL_CLASH_SECRET>",
+  "ruleset_mode": "local",
+  "mux": { "enabled": false }
+}
+```
+
+### 2. `GET /` 或 `GET /convert`（方便浏览器 / curl 快速调试）
+- 可重复传入多个 `url=`（支持机场订阅或直接传节点 URI）与多个 `node=`（URL 编码后的 `vless://` / `hysteria2://` / `trojan://`）：
+  ```text
+  https://<your-worker>.workers.dev/convert?token=<TOKEN>&url=<encoded_sub1>&url=<encoded_sub2>&node=<encoded_vless_uri>&node=<encoded_hy2_uri>
+  ```
+- 若未传 `url=` / `node=`，自动回退使用 Worker 环境变量 `SUB_URLS` / `CUSTOM_NODES_JSON`。
+
+### 3. `GET /cn_ip` & `GET /health`
+- `GET /cn_ip`：返回最新国内 IPv4 CIDR 列表；
+- `GET /health`：免鉴权健康检查。
+
+---
+
+## 内置防双重隧道与 VPN 放行机制
+1. **自动防双重代理**：Worker 自动提取所有订阅和自建节点的 `server` 域名/IP 以及共享机场父域名（如多个节点共享 `*.137872.xyz`、`*.openkiri.zip`），同时写入 `dns_direct`（绕过 FakeIP）与 `route.rules -> DIRECT`，手机/电脑自开梯子绝不会套娃双重隧道。
+2. **VPN 流量保护**：标准 VPN 端口（WireGuard `51820`、IPsec `500/4500`、OpenVPN `1194`、L2TP/PPTP `1701/1723`、Tailscale `41641`）自动 `DIRECT`；公司 GlobalProtect / GlobalConnect 等 443 端口 SSL VPN 只需把网关域名/通配符加入 `bypass_direct` 或 `custom_rules`（如 `DOMAIN-SUFFIX,synopsys.com,DIRECT`），即同时免 FakeIP + 路由直连。
+
+---
+
+## 部署步骤（交给 Hermes）
 
 ```bash
 cd /data0/codes/mi-singbox/worker
 npm install
 
-# 1. 配置必需的 Secrets（不要明文写入 wrangler.toml）
-wrangler secret put ACCESS_TOKEN        # 自定义强随机鉴权 Token
-wrangler secret put SUB_URLS            # 机场订阅地址（多个用逗号或换行分隔）
-wrangler secret put CLASH_SECRET        # Web 面板 API 密钥（可留空）
-wrangler secret put CUSTOM_NODES_JSON   # 自建节点 JSON 数组（格式见下方）
-
-# 可选覆盖：
-# wrangler secret put MUX_CONFIG_JSON
-# wrangler secret put EXTRA_RULES_JSON
+# 1. 只需设置鉴权 Token（可选设置默认 CLASH_SECRET；订阅/节点/规则全部可由路由器动态传入）
+wrangler secret put ACCESS_TOKEN
+# 可选默认回退值：
+# wrangler secret put CLASH_SECRET
+# wrangler secret put SUB_URLS
 
 # 2. 部署
 wrangler deploy
 ```
 
-## `CUSTOM_NODES_JSON` 示例
-
-```json
-[
-  {
-    "type": "vless",
-    "tag": "[4]US🇺🇸Kiri-Lite-Reality",
-    "server": "<SERVER_IP>",
-    "server_port": 2083,
-    "uuid": "<UUID>",
-    "flow": "xtls-rprx-vision",
-    "tls": {
-      "enabled": true,
-      "server_name": "<SNI>",
-      "alpn": ["h2", "http/1.1"],
-      "utls": { "enabled": true, "fingerprint": "chrome" },
-      "reality": { "enabled": true, "public_key": "<PUBKEY>", "short_id": "<SID>" }
-    },
-    "groups": ["👉 手动选择", "🤖 AI 平台"],
-    "include_in_auto": false
-  },
-  {
-    "type": "hysteria2",
-    "tag": "[4]US🇺🇸Kiri-Lite-HY2",
-    "server": "<SERVER_IP>",
-    "server_port": 20000,
-    "up_mbps": 30,
-    "down_mbps": 100,
-    "password": "<PASSWORD>",
-    "obfs": { "type": "salamander", "password": "<OBFS_PASSWORD>" },
-    "tls": { "enabled": true, "server_name": "<SNI>", "alpn": ["h3"] },
-    "groups": ["👉 手动选择"],
-    "include_in_auto": false
-  }
-]
-```
-
-## 本地验证
-
+本地测试：
 ```bash
 npm test
 ```
