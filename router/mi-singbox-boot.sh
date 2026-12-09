@@ -37,17 +37,17 @@ ensure_ssh() {
     [ -s "$BASE_DIR/etc/authorized_keys" ] && ln -sf "$BASE_DIR/etc/authorized_keys" /etc/dropbear/authorized_keys
 }
 
-# 3. 确保 procd 服务脚本与 CLI 快捷命令存在
+# 3. 确保 procd 服务脚本与 mibox TUI 快捷命令存在
 ensure_install() {
     if [ -f "$INIT_SRC" ] && [ ! -f "$INIT_DST" ]; then
         cp -f "$INIT_SRC" "$INIT_DST"
         chmod +x "$INIT_DST"
     fi
-    if [ ! -e /usr/bin/mi-proxy ] && [ -x "$BASE_DIR/scripts/mi-proxy" ]; then
-        ln -sf "$BASE_DIR/scripts/mi-proxy" /usr/bin/mi-proxy 2>/dev/null || true
-    fi
     if ! grep -q 'mi-singbox/scripts' /etc/profile 2>/dev/null; then
-        echo 'export PATH="/data/other/mi-singbox/scripts:$PATH"' >> /etc/profile
+        cat >> /etc/profile << 'EOF'
+export PATH="/data/other/mi-singbox/scripts:$PATH"
+alias mibox='/data/other/mi-singbox/scripts/mibox'
+EOF
     fi
 }
 

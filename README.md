@@ -32,13 +32,24 @@ cd webui && npm install && npm run build
 cd worker && npm test
 ```
 
-### 路由器端常用命令
+### 一键安装与 TUI 控制台
 ```bash
-mi-proxy status              # 查看进程、内存、存储与防火墙状态
-mi-proxy update              # 从 Cloudflare Worker 更新配置并热重载
-mi-proxy update-rules        # 更新本地 .srs 规则集与 cn_ip.txt
-mi-proxy reload              # 校验并热重载配置
-mi-proxy bypass list         # 查看绕过白名单
-mi-proxy bypass add <mac|ip> # 添加绕过设备
-mi-proxy rollback-shellcrash # 紧急一键回滚到原 ShellCrash
+# 从电脑一键部署（--build 可重新编译内核与面板）
+./install.sh
+
+# SSH 登录路由器后直接输入 mibox 打开交互式 TUI（类似原 crash）
+mibox
+```
+
+### 路由器端常用快捷命令
+```bash
+mibox                       # 打开交互式 TUI 菜单
+mibox status                # 查看进程、内存、CPU 调优与 O(1) 防火墙状态
+mibox bench                 # 一键代理速度与延迟自检
+mibox update                # 从 Cloudflare Worker 更新配置并热重载
+mibox update-rules          # 更新本地 .srs 规则集与 cn_ip.txt
+mibox reload                # 校验并热重载配置 (SIGHUP)
+mibox bypass list           # 查看绕过白名单
+mibox bypass add <mac|ip>   # 添加绕过设备
+mibox rollback-shellcrash   # 紧急一键回滚到原 ShellCrash
 ```

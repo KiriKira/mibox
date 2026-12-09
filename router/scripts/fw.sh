@@ -1,13 +1,13 @@
 #!/bin/sh
 # /data/other/mi-singbox/scripts/fw.sh
-# 小米 BE6500 Pro (IPQ5322, Linux 5.4, iptables 1.6.2 + ipset 6.38) 透明代理防火墙
-# 模式: TCP REDIRECT (:7892) + UDP TPROXY (:7893) + DNS Hijack (:1053)
-# 特点:
-#   - 仅拦截 br-lan，完全不动 br-miot 和 petbroker
-#   - FakeIP (198.18.0.0/15) 全端口拦截，保证域名访问任意非标端口都正常代理
-#   - 其余直连 IP 按 COMMON_PORTS 过滤，BT/PT/P2P 随机高端口直接绕过走高通 PPE 硬件加速
-#   - 国内 IP 通过 ipset mi_cn_ip 放行，继续享受高通 PPE/ECM 硬件转发加速
-#   - mangle PREROUTING 增加 ! --physdev-is-bridged 规避 QCA bridge-nf-call-iptables 冲突
+# 小米 BE6500 Pro (IPQ5322, Linux 5.4, iptables 1.6.2 + ipset 6.38) 高性能 O(1) 透明代理防火墙
+# 优化点:
+#   1. 所有保留段 + 4500+ CN IP 合并进单个 ipset mi_direct_ip (O(1) 查表，替代 10 条线性规则)
+#   2. 所有绕过 MAC / IP 合并进 ipset mi_bypass_mac / mi_bypass_ip (O(1) 查表)
+#   3. 自动识别本机已有 DNAT 设备（如 petbroker 192.168.31.217）并放行，绝不抢占其流量
+#   4. FakeIP (198.18.0.0/15) 走独立 3 条极速直通链，跳过 mi_direct_ip 查表，且全端口拦截
+#   5. UDP mangle 增加 CONNMARK 极速路径：首包分类打标，后续包 1 条规则 O(1) 直接 TPROXY/RETURN
+#   6. 仅作用于 br-lan + ! --physdev-is-bridged，规避高通 ECM 桥接冲突，国内流量直走 PPE 硬件加速
 
 set -e
 
@@ -20,6 +20,7 @@ DNS_PORT="${DNS_PORT:-1053}"
 REDIR_PORT="${REDIR_PORT:-7892}"
 TPROXY_PORT="${TPROXY_PORT:-7893}"
 TPROXY_MARK="${TPROXY_MARK:-0x1ed4}"
+BYPASS_CMARK="${BYPASS_CMARK:-0x1ed5}"
 TPROXY_TABLE="${TPROXY_TABLE:-100}"
 ROUTING_MARK="${ROUTING_MARK:-0x1ed6}"
 FAKEIP_CIDR="${FAKEIP_CIDR:-198.18.0.0/15}"
@@ -29,73 +30,68 @@ CN_IP_BYPASS="${CN_IP_BYPASS:-1}"
 BYPASS_MAC_FILE="$BASE_DIR/etc/bypass.mac"
 BYPASS_IP_FILE="$BASE_DIR/etc/bypass.ip"
 CN_IP_FILE="$BASE_DIR/data/cn_ip.txt"
-IPSET_CN="mi_cn_ip"
+
+SET_DIRECT="mi_direct_ip"
+SET_BMAC="mi_bypass_mac"
+SET_BIP="mi_bypass_ip"
 
 log_msg() {
     logger -t mi-singbox-fw "$1" 2>/dev/null || true
     echo "[fw] $1"
 }
 
-load_cn_ipset() {
-    [ "$CN_IP_BYPASS" = "1" ] || return 0
-    [ -s "$CN_IP_FILE" ] || { log_msg "cn_ip.txt missing, skipping cn_ip ipset"; return 0; }
-    ipset create "$IPSET_CN" hash:net maxelem 65536 -exist 2>/dev/null || true
-    ipset flush "$IPSET_CN" 2>/dev/null || true
-    awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ { printf "add %s %s\n", set, $1 }' set="$IPSET_CN" "$CN_IP_FILE" | ipset restore -! 2>/dev/null
-}
+load_ipsets() {
+    # 1. 合并所有保留/私网地址 + CN IP 到单个 hash:net ipset (O(1) 查表)
+    ipset create "$SET_DIRECT" hash:net maxelem 65536 -exist 2>/dev/null || true
+    ipset flush "$SET_DIRECT" 2>/dev/null || true
+    {
+        for cidr in \
+            0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
+            169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 \
+            224.0.0.0/4 240.0.0.0/4; do
+            echo "add $SET_DIRECT $cidr"
+        done
+        if [ "$CN_IP_BYPASS" = "1" ] && [ -s "$CN_IP_FILE" ]; then
+            awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ { printf "add %s %s\n", set, $1 }' set="$SET_DIRECT" "$CN_IP_FILE"
+        fi
+    } | ipset restore -! 2>/dev/null
 
-add_bypass_rules() {
-    table="$1"
-    chain="$2"
+    # 2. 绕过 MAC 集合 (O(1) hash:mac)
+    ipset create "$SET_BMAC" hash:mac maxelem 1024 -exist 2>/dev/null || true
+    ipset flush "$SET_BMAC" 2>/dev/null || true
     if [ -s "$BYPASS_MAC_FILE" ]; then
-        while IFS= read -r mac || [ -n "$mac" ]; do
-            mac="$(echo "$mac" | sed 's/#.*//; s/[[:space:]]//g' | tr 'a-f' 'A-F')"
-            [ -n "$mac" ] || continue
-            iptables -t "$table" -A "$chain" -m mac --mac-source "$mac" -j RETURN
-        done < "$BYPASS_MAC_FILE"
+        awk '{ gsub(/#.*/, ""); gsub(/[[:space:]]/, ""); if ($0 ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/) printf "add %s %s\n", set, toupper($0) }' \
+            set="$SET_BMAC" "$BYPASS_MAC_FILE" | ipset restore -! 2>/dev/null || true
     fi
-    if [ -s "$BYPASS_IP_FILE" ]; then
-        while IFS= read -r ip || [ -n "$ip" ]; do
-            ip="$(echo "$ip" | sed 's/#.*//; s/[[:space:]]//g')"
-            [ -n "$ip" ] || continue
-            iptables -t "$table" -A "$chain" -s "$ip" -j RETURN
-        done < "$BYPASS_IP_FILE"
-    fi
+
+    # 3. 绕过 IP 集合 (O(1) hash:ip) + 自动保护已有本地 DNAT 设备（如 petbroker）
+    ipset create "$SET_BIP" hash:ip maxelem 1024 -exist 2>/dev/null || true
+    ipset flush "$SET_BIP" 2>/dev/null || true
+    {
+        if [ -s "$BYPASS_IP_FILE" ]; then
+            awk '{ gsub(/#.*/, ""); gsub(/[[:space:]]/, ""); if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) printf "add %s %s\n", set, $0 }' \
+                set="$SET_BIP" "$BYPASS_IP_FILE"
+        fi
+        # 自动探测 nat PREROUTING 中已存在的单机 DNAT 源 IP（如 petbroker 的 192.168.31.217），避免劫持
+        iptables -t nat -S PREROUTING 2>/dev/null | awk '
+            /-j DNAT/ {
+                for (i=1; i<=NF; i++) {
+                    if ($i == "-s" && i < NF) {
+                        ip = $(i+1); sub(/\/32$/, "", ip)
+                        if (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) printf "add %s %s\n", set, ip
+                    }
+                }
+            }' set="$SET_BIP"
+    } | ipset restore -! 2>/dev/null || true
 }
 
-add_reserved_return() {
-    table="$1"
-    chain="$2"
-    iptables -t "$table" -A "$chain" -m mark --mark "$ROUTING_MARK" -j RETURN
-    for cidr in \
-        0.0.0.0/8 \
-        10.0.0.0/8 \
-        100.64.0.0/10 \
-        127.0.0.0/8 \
-        169.254.0.0/16 \
-        172.16.0.0/12 \
-        192.168.0.0/16 \
-        224.0.0.0/4 \
-        240.0.0.0/4; do
-        iptables -t "$table" -A "$chain" -d "$cidr" -j RETURN
-    done
-    if [ "$CN_IP_BYPASS" = "1" ] && ipset list "$IPSET_CN" >/dev/null 2>&1; then
-        iptables -t "$table" -A "$chain" -m set --match-set "$IPSET_CN" dst -j RETURN
-    fi
-}
-
-# 将多端口按 15 个一组拆成 multiport 规则（iptables 限制单条最多 15 端口）
+# 将 COMMON_PORTS 按 15 个一组拆成 multiport 跳转规则
 attach_port_jumps() {
     table="$1"
     proto="$2"
     target_chain="$3"
     extra_match="$4"
 
-    # 1. FakeIP 网段全端口拦截（确保域名访问非标端口也能代理）
-    # shellcheck disable=SC2086
-    iptables -t "$table" -A PREROUTING -i "$LAN_IFACE" $extra_match -d "$FAKEIP_CIDR" -p "$proto" -j "$target_chain"
-
-    # 2. 其余流量：若配置了 COMMON_PORTS 则仅拦截常用端口（放行 BT/P2P 高端口）
     if [ -z "$COMMON_PORTS" ]; then
         # shellcheck disable=SC2086
         iptables -t "$table" -A PREROUTING -i "$LAN_IFACE" $extra_match -p "$proto" -j "$target_chain"
@@ -126,70 +122,99 @@ attach_port_jumps() {
 }
 
 fw_stop() {
-    # 清理 nat 跳转与自定义链
-    iptables -t nat -S PREROUTING 2>/dev/null | grep -E 'mi_sb_(dns|tcp)' | while IFS= read -r rule; do
+    iptables -t nat -S PREROUTING 2>/dev/null | grep -E 'mi_sb_' | while IFS= read -r rule; do
         # shellcheck disable=SC2086
         iptables -t nat $(echo "$rule" | sed 's/^-A /-D /') 2>/dev/null || true
     done
-    for c in mi_sb_dns mi_sb_tcp; do
+    for c in mi_sb_dns mi_sb_tcp mi_sb_tcp_fake; do
         iptables -t nat -F "$c" 2>/dev/null || true
         iptables -t nat -X "$c" 2>/dev/null || true
     done
 
-    # 清理 mangle 跳转与自定义链
-    iptables -t mangle -S PREROUTING 2>/dev/null | grep -E 'mi_sb_udp' | while IFS= read -r rule; do
+    iptables -t mangle -S PREROUTING 2>/dev/null | grep -E 'mi_sb_' | while IFS= read -r rule; do
         # shellcheck disable=SC2086
         iptables -t mangle $(echo "$rule" | sed 's/^-A /-D /') 2>/dev/null || true
     done
-    iptables -t mangle -F mi_sb_udp 2>/dev/null || true
-    iptables -t mangle -X mi_sb_udp 2>/dev/null || true
+    for c in mi_sb_udp mi_sb_udp_fake; do
+        iptables -t mangle -F "$c" 2>/dev/null || true
+        iptables -t mangle -X "$c" 2>/dev/null || true
+    done
 
-    # 清理 UDP TPROXY 策略路由
     while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
     ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
 }
 
 fw_start() {
     fw_stop
-    load_cn_ipset
+    load_ipsets
 
-    # -------- 1. DNS 劫持 (br-lan 53 -> 1053) --------
+    # -------- 1. DNS 劫持 (br-lan 53 -> 1053, O(1) 绕过检查) --------
     iptables -t nat -N mi_sb_dns
     iptables -t nat -A mi_sb_dns -m mark --mark "$ROUTING_MARK" -j RETURN
-    add_bypass_rules nat mi_sb_dns
+    iptables -t nat -A mi_sb_dns -m set --match-set "$SET_BMAC" src -j RETURN
+    iptables -t nat -A mi_sb_dns -m set --match-set "$SET_BIP" src -j RETURN
     iptables -t nat -A mi_sb_dns -s "$LAN_SUBNET" -p udp -j REDIRECT --to-ports "$DNS_PORT"
     iptables -t nat -A mi_sb_dns -s "$LAN_SUBNET" -p tcp -j REDIRECT --to-ports "$DNS_PORT"
 
     iptables -t nat -I PREROUTING 1 -i "$LAN_IFACE" -p udp --dport 53 -j mi_sb_dns
     iptables -t nat -I PREROUTING 2 -i "$LAN_IFACE" -p tcp --dport 53 -j mi_sb_dns
 
-    # -------- 2. TCP 透明代理 (REDIRECT -> 7892) --------
+    # -------- 2. TCP FakeIP 极速直通链（全端口，跳过 mi_direct_ip） --------
+    iptables -t nat -N mi_sb_tcp_fake
+    iptables -t nat -A mi_sb_tcp_fake -m mark --mark "$ROUTING_MARK" -j RETURN
+    iptables -t nat -A mi_sb_tcp_fake -m set --match-set "$SET_BMAC" src -j RETURN
+    iptables -t nat -A mi_sb_tcp_fake -m set --match-set "$SET_BIP" src -j RETURN
+    iptables -t nat -A mi_sb_tcp_fake -s "$LAN_SUBNET" -p tcp -j REDIRECT --to-ports "$REDIR_PORT"
+
+    # -------- 3. TCP 普通流量链（5 条 O(1) 规则替代原 22 条线性规则） --------
     iptables -t nat -N mi_sb_tcp
-    iptables -t nat -A mi_sb_tcp -p tcp --dport 53 -j RETURN
-    add_reserved_return nat mi_sb_tcp
-    add_bypass_rules nat mi_sb_tcp
+    iptables -t nat -A mi_sb_tcp -m mark --mark "$ROUTING_MARK" -j RETURN
+    iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_DIRECT" dst -j RETURN
+    iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_BMAC" src -j RETURN
+    iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_BIP" src -j RETURN
     iptables -t nat -A mi_sb_tcp -s "$LAN_SUBNET" -p tcp -j REDIRECT --to-ports "$REDIR_PORT"
 
+    iptables -t nat -A PREROUTING -i "$LAN_IFACE" -d "$FAKEIP_CIDR" -p tcp -j mi_sb_tcp_fake
     attach_port_jumps nat tcp mi_sb_tcp ""
 
-    # -------- 3. UDP 透明代理 (TPROXY -> 7893) --------
+    # -------- 4. UDP TPROXY + CONNMARK O(1) 极速路径 --------
     ip rule add fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE"
     ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_TABLE"
 
-    iptables -t mangle -N mi_sb_udp
-    iptables -t mangle -A mi_sb_udp -p udp --dport 53 -j RETURN
-    add_reserved_return mangle mi_sb_udp
-    add_bypass_rules mangle mi_sb_udp
-    iptables -t mangle -A mi_sb_udp -s "$LAN_SUBNET" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
-
-    # 规避高通 ECM bridge-nf-call-iptables=1 干扰二层桥接流量
     PHYSDEV_MATCH=""
     if iptables -t mangle -m physdev -h >/dev/null 2>&1; then
         PHYSDEV_MATCH="-m physdev ! --physdev-is-bridged"
     fi
+
+    # 4a. UDP FakeIP 极速链（全端口）
+    iptables -t mangle -N mi_sb_udp_fake
+    iptables -t mangle -A mi_sb_udp_fake -m connmark --mark "$TPROXY_MARK" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
+    iptables -t mangle -A mi_sb_udp_fake -m connmark --mark "$BYPASS_CMARK" -j RETURN
+    iptables -t mangle -A mi_sb_udp_fake -m mark --mark "$ROUTING_MARK" -j RETURN
+    iptables -t mangle -A mi_sb_udp_fake -m set --match-set "$SET_BMAC" src -j CONNMARK --set-mark "$BYPASS_CMARK"
+    iptables -t mangle -A mi_sb_udp_fake -m set --match-set "$SET_BIP" src -j CONNMARK --set-mark "$BYPASS_CMARK"
+    iptables -t mangle -A mi_sb_udp_fake -m connmark --mark "$BYPASS_CMARK" -j RETURN
+    iptables -t mangle -A mi_sb_udp_fake -s "$LAN_SUBNET" -p udp -j CONNMARK --set-mark "$TPROXY_MARK"
+    iptables -t mangle -A mi_sb_udp_fake -s "$LAN_SUBNET" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
+
+    # 4b. UDP 常用端口链（CONNMARK 首包分类，后续包 1 条规则直通！）
+    iptables -t mangle -N mi_sb_udp
+    iptables -t mangle -A mi_sb_udp -m connmark --mark "$TPROXY_MARK" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
+    iptables -t mangle -A mi_sb_udp -m connmark --mark "$BYPASS_CMARK" -j RETURN
+    iptables -t mangle -A mi_sb_udp -p udp --dport 53 -j RETURN
+    iptables -t mangle -A mi_sb_udp -m mark --mark "$ROUTING_MARK" -j RETURN
+    iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_DIRECT" dst -j CONNMARK --set-mark "$BYPASS_CMARK"
+    iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_BMAC" src -j CONNMARK --set-mark "$BYPASS_CMARK"
+    iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_BIP" src -j CONNMARK --set-mark "$BYPASS_CMARK"
+    iptables -t mangle -A mi_sb_udp -m connmark --mark "$BYPASS_CMARK" -j RETURN
+    iptables -t mangle -A mi_sb_udp -s "$LAN_SUBNET" -p udp -j CONNMARK --set-mark "$TPROXY_MARK"
+    iptables -t mangle -A mi_sb_udp -s "$LAN_SUBNET" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
+
+    # shellcheck disable=SC2086
+    iptables -t mangle -A PREROUTING -i "$LAN_IFACE" $PHYSDEV_MATCH -d "$FAKEIP_CIDR" -p udp -j mi_sb_udp_fake
     attach_port_jumps mangle udp mi_sb_udp "$PHYSDEV_MATCH"
 
-    log_msg "firewall rules applied (TCP REDIRECT:$REDIR_PORT, UDP TPROXY:$TPROXY_PORT, DNS:$DNS_PORT, CN_BYPASS=$CN_IP_BYPASS)"
+    log_msg "O(1) ipset+CONNMARK firewall active (TCP:$REDIR_PORT UDP:$TPROXY_PORT DNS:$DNS_PORT CN_BYPASS=$CN_IP_BYPASS)"
 }
 
 fw_status() {
@@ -197,11 +222,14 @@ fw_status() {
     iptables -t nat -S PREROUTING | grep -E 'mi_sb_' || echo "(none)"
     echo "=== MANGLE PREROUTING (mi_sb) ==="
     iptables -t mangle -S PREROUTING | grep -E 'mi_sb_' || echo "(none)"
+    echo "=== IPSETS (O(1) hash tables) ==="
+    for s in "$SET_DIRECT" "$SET_BMAC" "$SET_BIP"; do
+        cnt="$(ipset list "$s" -t 2>/dev/null | awk '/Number of entries:/ {print $4}')"
+        printf "  %-16s entries: %s\n" "$s" "${cnt:-N/A}"
+    done
     echo "=== IP RULE / TABLE $TPROXY_TABLE ==="
     ip rule show | grep -E "$TPROXY_MARK|lookup $TPROXY_TABLE" || echo "(none)"
     ip route show table "$TPROXY_TABLE" 2>/dev/null || echo "(empty)"
-    echo "=== IPSET $IPSET_CN ==="
-    ipset list "$IPSET_CN" -t 2>/dev/null | grep -E 'Name:|Number of entries:' || echo "(not loaded)"
 }
 
 case "$1" in

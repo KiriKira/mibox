@@ -24,7 +24,6 @@ const RULESET_LIST: Array<{ tag: string; file: string; detour: string }> = [
   { tag: 'private', file: 'private.srs', detour: 'DIRECT' },
   { tag: 'cn', file: 'cn.srs', detour: 'DIRECT' },
   { tag: 'cnip', file: 'cnip.srs', detour: 'DIRECT' },
-  { tag: 'ads', file: 'ads.srs', detour: 'DIRECT' },
   { tag: 'ai', file: 'ai.srs', detour: '🚀 节点选择' },
   { tag: 'youtube', file: 'youtube.srs', detour: '🚀 节点选择' },
   { tag: 'netflix', file: 'netflix.srs', detour: '🚀 节点选择' },
@@ -130,13 +129,26 @@ function stripCustomMeta(node: CustomNodeInput): SingboxOutbound {
   return rest;
 }
 
+function tuneOutboundDialer(node: SingboxOutbound): SingboxOutbound {
+  // Note: Do NOT blindly enable tcp_fast_open on China PPPoE WAN — middleboxes often drop SYN+DATA
+  // causing a 200-300ms retransmit penalty. Keep TCP keep-alive warm instead.
+  if (node.type === 'trojan' || node.type === 'vless') {
+    return {
+      tcp_keep_alive: '30s',
+      tcp_keep_alive_interval: '10s',
+      ...node,
+    };
+  }
+  return node;
+}
+
 export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unknown> {
   const rulesetBase = (opts.rulesetBaseUrl || 'https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset').replace(/\/+$/, '');
   const clientSubnet = opts.clientSubnet || '116.228.111.0/24';
 
   const customList = opts.customNodes || [];
-  const airportWithMux = applyMultiplex(opts.airportNodes, opts.muxPolicy);
-  const customClean = applyMultiplex(customList.map(stripCustomMeta), opts.muxPolicy);
+  const airportWithMux = applyMultiplex(opts.airportNodes, opts.muxPolicy).map(tuneOutboundDialer);
+  const customClean = applyMultiplex(customList.map(stripCustomMeta), opts.muxPolicy).map(tuneOutboundDialer);
 
   // Deduplicate tags across airport + custom nodes
   const allLeafNodes = deduplicateTags([...airportWithMux, ...customClean]);
@@ -178,8 +190,8 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
         tag: reg.tag,
         outbounds: members,
         url: 'https://www.gstatic.com/generate_204',
-        interval: '5m',
-        tolerance: 50,
+        interval: '3m',
+        tolerance: 30,
       });
     } else {
       // Keep selector pointing to main selector so rules referencing region tag never break config check
@@ -233,8 +245,8 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
       tag: '♻️ 自动选择',
       outbounds: autoMembers,
       url: 'https://www.gstatic.com/generate_204',
-      interval: '5m',
-      tolerance: 50,
+      interval: '3m',
+      tolerance: 30,
     },
     serviceSelector('🤖 AI 平台', ['🇺🇸 美国节点', '🇯🇵 日本节点', '🇸🇬 新加坡节点', '🚀 节点选择']),
     serviceSelector('📹 油管视频', ['🚀 节点选择', '🇭🇰 香港节点', '🇯🇵 日本节点', '🇺🇸 美国节点']),
@@ -265,12 +277,15 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
   ];
 
   const routeRules: Record<string, unknown>[] = [
+    // FakeIP (198.18.0.0/15) already provides exact domain via reverse_mapping —
+    // only sniff non-FakeIP connections (saves TLS peek/parse on ~95% of LAN traffic)
     {
+      ip_cidr: ['198.18.0.0/15'],
       domain_suffix: ['push.apple.com'],
       domain: ['Mijia Cloud'],
       invert: true,
       action: 'sniff',
-      timeout: '500ms',
+      timeout: '300ms',
     },
     { inbound: ['dns-in'], action: 'hijack-dns' },
     { clash_mode: 'Direct', outbound: 'DIRECT' },
@@ -339,19 +354,18 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
           },
         },
         {
-          type: 'https',
+          type: 'udp',
           tag: 'dns_resolver',
           server: '223.5.5.5',
-          server_port: 443,
+          server_port: 53,
           routing_mark: 7894,
         },
         {
-          type: 'https',
+          type: 'udp',
           tag: 'dns_direct',
-          server: 'dns.alidns.com',
-          server_port: 443,
+          server: '223.5.5.5',
+          server_port: 53,
           routing_mark: 7894,
-          domain_resolver: 'dns_resolver',
         },
         {
           type: 'https',
@@ -420,6 +434,7 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
         enabled: true,
         path: './data/cache.db',
         store_fakeip: true,
+        store_dns: true,
       },
       traffic_stats: {
         enabled: opts.statsEnabled ?? true,

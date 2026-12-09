@@ -43,6 +43,12 @@ def patch_option_experimental(build_dir: Path) -> None:
 
 def patch_trafficcontrol_manager(build_dir: Path) -> None:
     p = build_dir / "common/trafficcontrol/manager.go"
+    # Reduce closed ring buffer (trafficstats tracks full history) and keep closed totals O(1)
+    replace_once(
+        p,
+        "const closedConnectionsLimit = 1000",
+        "const closedConnectionsLimit = 64",
+    )
     replace_once(
         p,
         "\teventSubscriber *observable.Subscriber[ConnectionEvent]\n\teventObserver   *observable.Observer[ConnectionEvent]\n}",
@@ -62,7 +68,18 @@ def patch_trafficcontrol_manager(build_dir: Path) -> None:
     )
     replace_once(
         p,
-        "\tm.closedConnections.PushBack(metadataCopy)\n\tm.closedConnectionsAccess.Unlock()",
+        "\tif m.closedConnections.Len() >= closedConnectionsLimit {\n"
+        "\t\tevicted := m.closedConnections.PopFront()\n"
+        "\t\tm.closedUploadTotal += evicted.Upload.Load()\n"
+        "\t\tm.closedDownloadTotal += evicted.Download.Load()\n"
+        "\t}\n"
+        "\tm.closedConnections.PushBack(metadataCopy)\n"
+        "\tm.closedConnectionsAccess.Unlock()",
+        "\tm.closedUploadTotal += metadataCopy.Upload.Load()\n"
+        "\tm.closedDownloadTotal += metadataCopy.Download.Load()\n"
+        "\tif m.closedConnections.Len() >= closedConnectionsLimit {\n"
+        "\t\tm.closedConnections.PopFront()\n"
+        "\t}\n"
         "\tm.closedConnections.PushBack(metadataCopy)\n"
         "\tm.closedConnectionsAccess.Unlock()\n"
         "\tm.closeHooksAccess.RLock()\n"
@@ -71,6 +88,27 @@ def patch_trafficcontrol_manager(build_dir: Path) -> None:
         "\tfor _, fn := range hooks {\n"
         "\t\tfn(&metadataCopy)\n"
         "\t}",
+    )
+    # O(1) closed totals in Total() and Clear() (no O(N) closedConnections loop!)
+    replace_once(
+        p,
+        "\tuplinkTotal = m.closedUploadTotal\n"
+        "\tdownlinkTotal = m.closedDownloadTotal\n"
+        "\tfor element := m.closedConnections.Front(); element != nil; element = element.Next() {\n"
+        "\t\tuplinkTotal += element.Value.Upload.Load()\n"
+        "\t\tdownlinkTotal += element.Value.Download.Load()\n"
+        "\t}",
+        "\tuplinkTotal = m.closedUploadTotal\n"
+        "\tdownlinkTotal = m.closedDownloadTotal",
+    )
+    replace_once(
+        p,
+        "\tfor element := m.closedConnections.Front(); element != nil; element = element.Next() {\n"
+        "\t\tm.closedUploadTotal += element.Value.Upload.Load()\n"
+        "\t\tm.closedDownloadTotal += element.Value.Download.Load()\n"
+        "\t}\n"
+        "\tm.closedConnections.Init()",
+        "\tm.closedConnections.Init()",
     )
 
 

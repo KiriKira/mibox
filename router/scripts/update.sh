@@ -17,7 +17,7 @@ update_rules() {
     BASE_URL="${RULESET_BASE_URL:-https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset}"
     mkdir -p "$BASE_DIR/ruleset" "$BASE_DIR/data"
     ok=0; fail=0
-    for f in private.srs cn.srs cnip.srs ads.srs ai.srs youtube.srs netflix.srs netflixip.srs telegramip.srs media.srs mediaip.srs google-cn.srs apple-cn.srs microsoft-cn.srs games-cn.srs games.srs proxy.srs; do
+    for f in private.srs cn.srs cnip.srs ai.srs youtube.srs netflix.srs netflixip.srs telegramip.srs media.srs mediaip.srs google-cn.srs apple-cn.srs microsoft-cn.srs games-cn.srs games.srs proxy.srs; do
         tmp="/tmp/mi-rs-${f}"
         if curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp" "${BASE_URL}/${f}" && [ -s "$tmp" ]; then
             mv -f "$tmp" "$BASE_DIR/ruleset/${f}"
