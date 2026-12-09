@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Apply minimal, deterministic mi-singbox patches & overlay onto a sing-box v1.14.8 build tree."""
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+OVERLAY = ROOT / "overlay"
+
+
+def replace_once(path: Path, target: str, replacement: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    if replacement in text:
+        return
+    count = text.count(target)
+    if count != 1:
+        raise RuntimeError(f"Expected 1 occurrence in {path}, found {count} for:\n{target}")
+    path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
+
+
+def patch_option_experimental(build_dir: Path) -> None:
+    p = build_dir / "option/experimental.go"
+    replace_once(
+        p,
+        "\tV2RayAPI  *V2RayAPIOptions  `json:\"v2ray_api,omitempty\"`\n\tDebug     *DebugOptions     `json:\"debug,omitempty\"`\n}",
+        "\tV2RayAPI     *V2RayAPIOptions     `json:\"v2ray_api,omitempty\"`\n"
+        "\tTrafficStats *TrafficStatsOptions `json:\"traffic_stats,omitempty\"`\n"
+        "\tDebug        *DebugOptions        `json:\"debug,omitempty\"`\n"
+        "}\n\n"
+        "type TrafficStatsOptions struct {\n"
+        "\tEnabled          bool               `json:\"enabled,omitempty\"`\n"
+        "\tPath             string             `json:\"path,omitempty\"`\n"
+        "\tFlushInterval    badoption.Duration `json:\"flush_interval,omitempty\"`\n"
+        "\tRetentionDays    int                `json:\"retention_days,omitempty\"`\n"
+        "\tMaxTargetsPerDay int                `json:\"max_targets_per_day,omitempty\"`\n"
+        "\tUpdateScript     string             `json:\"update_script,omitempty\"`\n"
+        "\tBypassDir        string             `json:\"bypass_dir,omitempty\"`\n"
+        "\tConfigPath       string             `json:\"config_path,omitempty\"`\n"
+        "}",
+    )
+
+
+def patch_trafficcontrol_manager(build_dir: Path) -> None:
+    p = build_dir / "common/trafficcontrol/manager.go"
+    replace_once(
+        p,
+        "\teventSubscriber *observable.Subscriber[ConnectionEvent]\n\teventObserver   *observable.Observer[ConnectionEvent]\n}",
+        "\teventSubscriber *observable.Subscriber[ConnectionEvent]\n"
+        "\teventObserver   *observable.Observer[ConnectionEvent]\n\n"
+        "\tcloseHooksAccess sync.RWMutex\n"
+        "\tcloseHooks       []func(*TrackerMetadata)\n"
+        "}\n\n"
+        "func (m *Manager) AddCloseHook(fn func(*TrackerMetadata)) {\n"
+        "\tif fn == nil {\n"
+        "\t\treturn\n"
+        "\t}\n"
+        "\tm.closeHooksAccess.Lock()\n"
+        "\tm.closeHooks = append(m.closeHooks, fn)\n"
+        "\tm.closeHooksAccess.Unlock()\n"
+        "}",
+    )
+    replace_once(
+        p,
+        "\tm.closedConnections.PushBack(metadataCopy)\n\tm.closedConnectionsAccess.Unlock()",
+        "\tm.closedConnections.PushBack(metadataCopy)\n"
+        "\tm.closedConnectionsAccess.Unlock()\n"
+        "\tm.closeHooksAccess.RLock()\n"
+        "\thooks := m.closeHooks\n"
+        "\tm.closeHooksAccess.RUnlock()\n"
+        "\tfor _, fn := range hooks {\n"
+        "\t\tfn(&metadataCopy)\n"
+        "\t}",
+    )
+
+
+def patch_box(build_dir: Path) -> None:
+    p = build_dir / "box.go"
+    replace_once(
+        p,
+        '\t"github.com/sagernet/sing-box/experimental/deprecated"\n',
+        '\t"github.com/sagernet/sing-box/experimental/deprecated"\n'
+        '\t"github.com/sagernet/sing-box/experimental/trafficstats"\n',
+    )
+    replace_once(
+        p,
+        "\t\ttrafficManager := trafficcontrol.NewManager()\n"
+        "\t\tservice.MustRegisterPtr(ctx, trafficManager)\n"
+        "\t\trouter.AppendTracker(trafficManager)\n"
+        "\t\tinternalServices = append(internalServices, trafficManager)",
+        "\t\ttrafficManager := trafficcontrol.NewManager()\n"
+        "\t\tservice.MustRegisterPtr(ctx, trafficManager)\n"
+        "\t\trouter.AppendTracker(trafficManager)\n"
+        "\t\tinternalServices = append(internalServices, trafficManager)\n"
+        "\t\ttrafficStats := trafficstats.NewService(ctx, logFactory.NewLogger(\"traffic-stats\"), trafficManager, experimentalOptions.TrafficStats)\n"
+        "\t\tservice.MustRegisterPtr(ctx, trafficStats)\n"
+        "\t\tinternalServices = append(internalServices, trafficStats)",
+    )
+
+
+def patch_clashapi_server(build_dir: Path) -> None:
+    p = build_dir / "experimental/clashapi/server.go"
+    replace_once(
+        p,
+        '\t"github.com/sagernet/sing-box/experimental/clashmode"\n',
+        '\t"github.com/sagernet/sing-box/experimental/clashmode"\n'
+        '\t"github.com/sagernet/sing-box/experimental/trafficstats"\n',
+    )
+    replace_once(
+        p,
+        "\t\ts.setupMetaAPI(r)\n\t})",
+        "\t\ts.setupMetaAPI(r)\n"
+        "\t\tif ts := service.PtrFromContext[trafficstats.Service](ctx); ts != nil {\n"
+        "\t\t\tr.Mount(\"/api/stats\", ts.StatsRouter())\n"
+        "\t\t\tr.Mount(\"/api/system\", ts.SystemRouter(s.clashMode.Mode, s.clashMode.ModeList))\n"
+        "\t\t}\n"
+        "\t})",
+    )
+    # Allow browser visiting http://router:9999/ directly to redirect to /ui/ without 401
+    replace_once(
+        p,
+        "\t\t\tif serverSecret == \"\" {\n\t\t\t\tnext.ServeHTTP(w, r)\n\t\t\t\treturn\n\t\t\t}",
+        "\t\t\tif serverSecret == \"\" {\n"
+        "\t\t\t\tnext.ServeHTTP(w, r)\n"
+        "\t\t\t\treturn\n"
+        "\t\t\t}\n"
+        "\t\t\tif r.URL.Path == \"/\" && r.Header.Get(\"Authorization\") == \"\" && strings.Contains(r.Header.Get(\"Accept\"), \"text/html\") {\n"
+        "\t\t\t\tnext.ServeHTTP(w, r)\n"
+        "\t\t\t\treturn\n"
+        "\t\t\t}",
+    )
+
+
+def copy_overlay(build_dir: Path) -> None:
+    for src in OVERLAY.rglob("*"):
+        if src.is_dir():
+            continue
+        rel = src.relative_to(OVERLAY)
+        dst = build_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def prune_unused_include_stubs(build_dir: Path) -> None:
+    # Remove unused include files that were replaced by our minimal registry
+    keep = {"registry.go", "quic.go", "quic_stub.go", "clashapi.go", "clashapi_stub.go"}
+    inc_dir = build_dir / "include"
+    for f in inc_dir.iterdir():
+        if f.is_file() and f.name not in keep:
+            f.unlink()
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} <build_dir>", file=sys.stderr)
+        sys.exit(1)
+    build_dir = Path(sys.argv[1]).resolve()
+    copy_overlay(build_dir)
+    prune_unused_include_stubs(build_dir)
+    patch_option_experimental(build_dir)
+    patch_trafficcontrol_manager(build_dir)
+    patch_box(build_dir)
+    patch_clashapi_server(build_dir)
+    print("Patches and overlay applied cleanly to", build_dir)
+
+
+if __name__ == "__main__":
+    main()

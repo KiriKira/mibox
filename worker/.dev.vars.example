@@ -1,0 +1,9 @@
+# Copy to .dev.vars for local testing, or set via `wrangler secret put <KEY>`
+ACCESS_TOKEN=change-me-strong-token
+CLASH_SECRET=
+SUB_URLS=https://example.com/your-subscription?clash=1
+CUSTOM_NODES_JSON=[]
+# Optional: override multiplex policy
+# MUX_CONFIG_JSON={"enabled":true,"protocol":"h2mux","max_connections":4,"padding":true,"apply_to":["trojan","vless"]}
+# Optional: extra routing rules JSON array
+# EXTRA_RULES_JSON=[]

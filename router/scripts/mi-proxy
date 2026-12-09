@@ -1,0 +1,113 @@
+#!/bin/sh
+# /data/other/mi-singbox/scripts/mi-proxy — 极简路由器代理管理 CLI
+
+BASE_DIR="/data/other/mi-singbox"
+BIN="$BASE_DIR/bin/sing-box"
+INIT="/etc/init.d/mi-singbox"
+FW="$BASE_DIR/scripts/fw.sh"
+UPD="$BASE_DIR/scripts/update.sh"
+MAC_FILE="$BASE_DIR/etc/bypass.mac"
+IP_FILE="$BASE_DIR/etc/bypass.ip"
+
+usage() {
+    cat << 'EOF'
+mi-proxy — 小米 BE6500 Pro 极简代理管理
+
+用法:
+  mi-proxy start | stop | restart | reload
+  mi-proxy update              从 Cloudflare Worker 拉取新配置并热重载
+  mi-proxy update-rules        更新本地 .srs 规则集与 cn_ip.txt
+  mi-proxy status              查看进程、内存、防火墙与端口状态
+  mi-proxy fw-reload           重设透明代理防火墙规则
+  mi-proxy bypass list         查看 MAC / IP 绕过白名单
+  mi-proxy bypass add <mac|ip> 添加绕过设备并立即生效
+  mi-proxy bypass del <mac|ip> 移除绕过设备并立即生效
+  mi-proxy rollback-shellcrash 停用 mi-singbox 并一键切回原 ShellCrash
+EOF
+}
+
+cmd_status() {
+    echo "=== Process ==="
+    PID="$(pidof sing-box | awk '{print $1}')"
+    if [ -n "$PID" ]; then
+        echo "Status: RUNNING (PID $PID)"
+        grep -E 'Name|VmRSS|Threads' "/proc/$PID/status" 2>/dev/null || true
+        "$BIN" version 2>/dev/null | head -n 4
+    else
+        echo "Status: STOPPED"
+    fi
+    echo "=== Storage ==="
+    du -sh "$BASE_DIR" "$BASE_DIR/bin" "$BASE_DIR/ruleset" "$BASE_DIR/data" "$BASE_DIR/ui" 2>/dev/null || true
+    echo "=== Firewall ==="
+    "$FW" status
+}
+
+cmd_bypass() {
+    action="$1"
+    val="$2"
+    mkdir -p "$BASE_DIR/etc"
+    touch "$MAC_FILE" "$IP_FILE"
+    case "$action" in
+        list|"")
+            echo "MAC bypass ($MAC_FILE):"
+            grep -vE '^[[:space:]]*(#|$)' "$MAC_FILE" || echo "  (empty)"
+            echo "IP bypass ($IP_FILE):"
+            grep -vE '^[[:space:]]*(#|$)' "$IP_FILE" || echo "  (empty)"
+            ;;
+        add)
+            [ -n "$val" ] || { echo "Missing MAC or IP"; exit 1; }
+            if echo "$val" | grep -qE '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$'; then
+                val="$(echo "$val" | tr 'A-F' 'a-f')"
+                grep -qi "^${val}$" "$MAC_FILE" || echo "$val" >> "$MAC_FILE"
+                echo "Added MAC: $val"
+            elif echo "$val" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$'; then
+                grep -qx "$val" "$IP_FILE" || echo "$val" >> "$IP_FILE"
+                echo "Added IP: $val"
+            else
+                echo "Invalid MAC or IP: $val" >&2; exit 1
+            fi
+            "$FW" restart
+            ;;
+        del)
+            [ -n "$val" ] || { echo "Missing MAC or IP"; exit 1; }
+            grep -vix "$val" "$MAC_FILE" > "${MAC_FILE}.tmp" && mv -f "${MAC_FILE}.tmp" "$MAC_FILE"
+            grep -vix "$val" "$IP_FILE" > "${IP_FILE}.tmp" && mv -f "${IP_FILE}.tmp" "$IP_FILE"
+            echo "Removed: $val"
+            "$FW" restart
+            ;;
+        *)
+            echo "Usage: mi-proxy bypass {list|add <mac|ip>|del <mac|ip>}" >&2; exit 1
+            ;;
+    esac
+}
+
+cmd_rollback() {
+    echo "==> Stopping mi-singbox..."
+    touch "$BASE_DIR/.disabled"
+    "$INIT" stop 2>/dev/null || true
+    "$FW" stop 2>/dev/null || true
+    uci set firewall.mi_singbox.enabled='0' 2>/dev/null || true
+    uci set firewall.ShellCrash.enabled='1' 2>/dev/null || true
+    uci commit firewall 2>/dev/null || true
+    if [ -x /etc/init.d/shellcrash ]; then
+        /etc/init.d/shellcrash enable 2>/dev/null || true
+        /etc/init.d/shellcrash start
+        echo "==> Rolled back to ShellCrash successfully."
+    else
+        echo "WARNING: /etc/init.d/shellcrash not found." >&2
+    fi
+}
+
+case "$1" in
+    start) rm -f "$BASE_DIR/.disabled"; "$INIT" start ;;
+    stop) "$INIT" stop ;;
+    restart) rm -f "$BASE_DIR/.disabled"; "$INIT" restart ;;
+    reload) "$INIT" reload ;;
+    update) "$UPD" ;;
+    update-rules) "$UPD" --rules ;;
+    status) cmd_status ;;
+    fw-reload) "$FW" restart ;;
+    bypass) shift; cmd_bypass "$@" ;;
+    rollback-shellcrash) cmd_rollback ;;
+    *) usage; exit 1 ;;
+esac

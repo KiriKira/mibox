@@ -1,0 +1,21 @@
+# Build artifacts and upstream clones
+core/.upstream/
+core/.build/
+core/dist/
+
+# Web UI
+webui/node_modules/
+webui/dist/
+
+# Cloudflare Worker
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+worker/.dev.vars
+
+# Local secrets & runtime files
+*.env
+*.secret
+*.local
+router/etc/env.conf
+.DS_Store

@@ -1,0 +1,9 @@
+name = "mi-singbox-sub"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+RULESET_BASE_URL = "https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset"
+CLIENT_SUBNET = "116.228.111.0/24"
+# Default multiplex policy (applied to trojan & non-vision vless; skipped on hy2 & xtls-rprx-vision)
+MUX_CONFIG_JSON = '{"enabled":false,"protocol":"h2mux","max_connections":4,"padding":true,"apply_to":["trojan","vless"]}'
