@@ -141,7 +141,8 @@ export default {
     if (url.pathname === '/cn_ip') {
       const cnIpUrl =
         env.CN_IP_URL ||
-        'https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset/cnip.txt';
+        // DustinWin/ruleset_geodata does not publish cnip.txt (404); use china-operator-ip (~4k CIDRs)
+        'https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt';
       const res = await fetch(cnIpUrl, { cf: { cacheTtl: 3600 } });
       if (!res.ok) {
         return new Response(`upstream error: ${res.status}`, { status: 502 });

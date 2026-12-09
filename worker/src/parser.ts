@@ -202,6 +202,22 @@ function parseClashProxies(yamlText: string): Record<string, unknown>[] {
       continue;
     }
 
+    // Block-style item whose first line is a bare `-`, followed by indented `key: value` lines:
+    //   proxies:
+    //     -
+    //       name: HK-1
+    //       type: trojan
+    if (trimmed === '-') {
+      while (stack.length > 0 && indent <= stack[stack.length - 1].indent) {
+        stack.pop();
+      }
+      if (stack.length === 0) {
+        flush();
+        current = {};
+      }
+      continue;
+    }
+
     // Check if this `- ` is a list item under a nested key or a new proxy item
     if (trimmed.startsWith('- ')) {
       while (stack.length > 0 && indent <= stack[stack.length - 1].indent) {

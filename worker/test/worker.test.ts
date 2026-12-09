@@ -49,6 +49,34 @@ proxies:
   assert.deepEqual(nodes[2].obfs, { type: 'salamander', password: 'obfspw' });
 });
 
+test('parseSubscription parses airport block-style YAML where each item starts with a bare `-`', () => {
+  const yaml = `
+proxies:
+  -
+    name: "🇭🇰 HK-1"
+    type: trojan
+    server: hk1.direct.137872.xyz
+    port: 443
+    password: pw1
+    sni: hk1.direct.137872.xyz
+    ws-opts:
+      path: /x
+  -
+    name: "🇯🇵 JP-2"
+    type: trojan
+    server: jp2.direct.137872.xyz
+    port: 443
+    password: pw2
+proxy-groups:
+  - name: PROXY
+`;
+  const nodes = parseSubscription(yaml);
+  assert.equal(nodes.length, 2);
+  assert.equal(nodes[0].tag, '🇭🇰 HK-1');
+  assert.equal(nodes[1].tag, '🇯🇵 JP-2');
+  assert.equal(nodes[1].server, 'jp2.direct.137872.xyz');
+});
+
 test('parseNodeUriEntry parses VLESS Reality (type=tcp, encoded alpn) and Hysteria2 (trailing slash) with groups', () => {
   const vless = parseNodeUriEntry(
     'vless://11111111-1111-1111-1111-111111111111@tkproxy.example.zip:28443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&alpn=h2%2Chttp%2F1.1&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=56ec1a59073ca1ae&type=tcp#tencent-tokyo | 👉 手动选择,🤖 AI 平台'
