@@ -418,8 +418,10 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
     { clash_mode: 'Direct', outbound: 'DIRECT' },
     { clash_mode: 'Global', outbound: 'GLOBAL' },
     { ip_is_private: true, outbound: 'DIRECT' },
-    // Standard VPN ports (WireGuard / IPsec / OpenVPN / L2TP / Tailscale) always DIRECT even if COMMON_PORTS is off
-    { port: [500, 1194, 1701, 1723, 4500, 41641, 51820], outbound: 'DIRECT' },
+    // Standard VPN, STUN/TURN (UU game booster), & Cloudflare Tunnel ports always DIRECT
+    { port: [500, 1194, 1701, 1723, 3478, 4500, 5349, 7844, 41641, 51820], outbound: 'DIRECT' },
+    // Cloudflare Tunnel & NetEase UU control domains always DIRECT
+    { domain_suffix: ['argotunnel.com', 'cftunnel.com', 'cfargotunnel.com', 'uu.163.com'], outbound: 'DIRECT' },
     // Proxy servers (anti-double-tunnel) & VPN gateways always DIRECT
     ...bypassRouteRules,
     // User extra JSON rules & ordered custom rules (exact / wildcard / suffix / keyword / ip_cidr)
@@ -518,16 +520,20 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
       rules: [
         { preferred_by: 'dns_hosts', action: 'route', server: 'dns_hosts' },
         { clash_mode: 'Direct', action: 'route', server: 'dns_direct' },
-        { domain_suffix: ['services.googleapis.cn'], query_type: ['A', 'AAAA'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+        // Cloudflare Tunnel (IPv6 NAS cloudflared): MUST resolve real SRV + real IPv6 AAAA via DoH (AliDNS drops AAAA!)
+        { domain_suffix: ['argotunnel.com', 'cftunnel.com', 'cfargotunnel.com'], action: 'route', server: 'dns_proxy' },
+        { domain_suffix: ['services.googleapis.cn'], query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
         { domain: dnsDirectDomains, action: 'route', server: 'dns_direct' },
         { domain_suffix: dnsDirectSuffixes, action: 'route', server: 'dns_direct' },
         ...(dnsDirectRegexes.length > 0 ? [{ domain_regex: dnsDirectRegexes, action: 'route', server: 'dns_direct' }] : []),
-        { clash_mode: 'Global', query_type: ['A', 'AAAA'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+        { clash_mode: 'Global', query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+        { clash_mode: 'Global', query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
         { rule_set: ['cn', 'private'], action: 'route', server: 'dns_direct' },
-        { query_type: ['A', 'AAAA'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+        // Proxied domains: IPv4 FakeIP + clean empty AAAA (prevents IPv6 leak/blackhole while preserving native IPv6 for direct & Cloudflare Tunnel!)
+        { query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+        { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
       ],
       final: 'dns_proxy',
-      strategy: 'ipv4_only',
       client_subnet: clientSubnet,
       reverse_mapping: true,
     },

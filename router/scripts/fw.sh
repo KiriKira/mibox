@@ -21,7 +21,7 @@ REDIR_PORT="${REDIR_PORT:-7892}"
 TPROXY_PORT="${TPROXY_PORT:-7893}"
 TPROXY_MARK="${TPROXY_MARK:-0x1ed4}"
 BYPASS_CMARK="${BYPASS_CMARK:-0x1ed5}"
-TPROXY_TABLE="${TPROXY_TABLE:-100}"
+TPROXY_TABLE="${TPROXY_TABLE:-178}"
 ROUTING_MARK="${ROUTING_MARK:-0x1ed6}"
 FAKEIP_CIDR="${FAKEIP_CIDR:-198.18.0.0/15}"
 COMMON_PORTS="${COMMON_PORTS:-22,80,143,194,443,465,587,853,993,995,5222,8080,8443,7531}"
@@ -32,7 +32,8 @@ BYPASS_IP_FILE="$BASE_DIR/etc/bypass.ip"
 VPN_BYPASS_FILE="$BASE_DIR/etc/vpn_bypass.conf"
 CUSTOM_RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
 CN_IP_FILE="$BASE_DIR/data/cn_ip.txt"
-VPN_PORTS="500,1194,1701,1723,4500,41641,51820"
+# 放行标准 VPN (WireGuard/IPsec/OpenVPN/Tailscale)、UU STUN/TURN (3478/5349)、Cloudflare Tunnel (7844)
+VPN_PORTS="500,1194,1701,1723,3478,4500,5349,7844,41641,51820"
 
 SET_DIRECT="mi_direct_ip"
 SET_BMAC="mi_bypass_mac"
@@ -51,7 +52,7 @@ load_ipsets() {
         for cidr in \
             0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
             169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 \
-            224.0.0.0/4 240.0.0.0/4; do
+            224.0.0.0/4 240.0.0.0/4 42.99.140.232/32; do
             echo "add $SET_DIRECT $cidr"
         done
         if [ "$CN_IP_BYPASS" = "1" ] && [ -s "$CN_IP_FILE" ]; then
@@ -159,6 +160,7 @@ fw_stop() {
     done
 
     while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
+    while ip rule del fwmark "$TPROXY_MARK" lookup 100 2>/dev/null; do :; done
     ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
 }
 
@@ -177,16 +179,16 @@ fw_start() {
     iptables -t nat -I PREROUTING 1 -i "$LAN_IFACE" -p udp --dport 53 -j mi_sb_dns
     iptables -t nat -I PREROUTING 2 -i "$LAN_IFACE" -p tcp --dport 53 -j mi_sb_dns
 
-    # -------- 2. TCP FakeIP 极速直通链（全端口，跳过 mi_direct_ip） --------
+    # -------- 2. TCP FakeIP 极速直通链（礼让 UU 等插件已打标流量 + 绕过白名单） --------
     iptables -t nat -N mi_sb_tcp_fake
-    iptables -t nat -A mi_sb_tcp_fake -m mark --mark "$ROUTING_MARK" -j RETURN
+    iptables -t nat -A mi_sb_tcp_fake -m mark ! --mark 0x0 -j RETURN
     iptables -t nat -A mi_sb_tcp_fake -m set --match-set "$SET_BMAC" src -j RETURN
     iptables -t nat -A mi_sb_tcp_fake -m set --match-set "$SET_BIP" src -j RETURN
     iptables -t nat -A mi_sb_tcp_fake -s "$LAN_SUBNET" -p tcp -j REDIRECT --to-ports "$REDIR_PORT"
 
-    # -------- 3. TCP 普通流量链（O(1) 查表 + 放行标准 VPN 端口） --------
+    # -------- 3. TCP 普通流量链（O(1) 查表 + 礼让 UU 已打标流量 + 放行 VPN/TURN/CF Tunnel 端口） --------
     iptables -t nat -N mi_sb_tcp
-    iptables -t nat -A mi_sb_tcp -m mark --mark "$ROUTING_MARK" -j RETURN
+    iptables -t nat -A mi_sb_tcp -m mark ! --mark 0x0 -j RETURN
     iptables -t nat -A mi_sb_tcp -p tcp -m multiport --dports "$VPN_PORTS" -j RETURN
     iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_DIRECT" dst -j RETURN
     iptables -t nat -A mi_sb_tcp -m set --match-set "$SET_BMAC" src -j RETURN
@@ -196,8 +198,8 @@ fw_start() {
     iptables -t nat -A PREROUTING -i "$LAN_IFACE" -d "$FAKEIP_CIDR" -p tcp -j mi_sb_tcp_fake
     attach_port_jumps nat tcp mi_sb_tcp ""
 
-    # -------- 4. UDP TPROXY + CONNMARK O(1) 极速路径 --------
-    ip rule add fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE"
+    # -------- 4. UDP TPROXY + CONNMARK O(1) 极速路径（独立 table 178 + 礼让 UU 插件 fwmark） --------
+    ip rule add pref 20000 fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE"
     ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_TABLE"
 
     PHYSDEV_MATCH=""
@@ -205,24 +207,24 @@ fw_start() {
         PHYSDEV_MATCH="-m physdev ! --physdev-is-bridged"
     fi
 
-    # 4a. UDP FakeIP 极速链（全端口）
+    # 4a. UDP FakeIP 极速链（全端口，先礼让非零 mark）
     iptables -t mangle -N mi_sb_udp_fake
+    iptables -t mangle -A mi_sb_udp_fake -m mark ! --mark 0x0 -j RETURN
     iptables -t mangle -A mi_sb_udp_fake -m connmark --mark "$TPROXY_MARK" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
     iptables -t mangle -A mi_sb_udp_fake -m connmark --mark "$BYPASS_CMARK" -j RETURN
-    iptables -t mangle -A mi_sb_udp_fake -m mark --mark "$ROUTING_MARK" -j RETURN
     iptables -t mangle -A mi_sb_udp_fake -m set --match-set "$SET_BMAC" src -j CONNMARK --set-mark "$BYPASS_CMARK"
     iptables -t mangle -A mi_sb_udp_fake -m set --match-set "$SET_BIP" src -j CONNMARK --set-mark "$BYPASS_CMARK"
     iptables -t mangle -A mi_sb_udp_fake -m connmark --mark "$BYPASS_CMARK" -j RETURN
     iptables -t mangle -A mi_sb_udp_fake -s "$LAN_SUBNET" -p udp -j CONNMARK --set-mark "$TPROXY_MARK"
     iptables -t mangle -A mi_sb_udp_fake -s "$LAN_SUBNET" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
 
-    # 4b. UDP 常用端口链（CONNMARK 首包分类，放行 WireGuard/IPsec/OpenVPN 端口，后续包 1 条规则直通！）
+    # 4b. UDP 常用端口链（先礼让 UU 插件/防回环非零 mark，再 CONNMARK 极速直通，放行 VPN/TURN/CF Tunnel 端口）
     iptables -t mangle -N mi_sb_udp
+    iptables -t mangle -A mi_sb_udp -m mark ! --mark 0x0 -j RETURN
     iptables -t mangle -A mi_sb_udp -m connmark --mark "$TPROXY_MARK" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$TPROXY_MARK/$TPROXY_MARK"
     iptables -t mangle -A mi_sb_udp -m connmark --mark "$BYPASS_CMARK" -j RETURN
     iptables -t mangle -A mi_sb_udp -p udp --dport 53 -j RETURN
     iptables -t mangle -A mi_sb_udp -p udp -m multiport --dports "$VPN_PORTS" -j CONNMARK --set-mark "$BYPASS_CMARK"
-    iptables -t mangle -A mi_sb_udp -m mark --mark "$ROUTING_MARK" -j RETURN
     iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_DIRECT" dst -j CONNMARK --set-mark "$BYPASS_CMARK"
     iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_BMAC" src -j CONNMARK --set-mark "$BYPASS_CMARK"
     iptables -t mangle -A mi_sb_udp -m set --match-set "$SET_BIP" src -j CONNMARK --set-mark "$BYPASS_CMARK"

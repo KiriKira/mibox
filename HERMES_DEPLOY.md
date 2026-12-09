@@ -54,3 +54,5 @@ cd /data0/codes/mi-singbox
   - WireGuard (`51820`) / IPsec (`500,4500`) / OpenVPN (`1194`) / L2TP / Tailscale (`41641`) 在内核防火墙层和 sing-box 路由层双重直连放行；
   - 公司 GlobalConnect / GlobalProtect 等 443 端口 VPN 域名（已预置 `*.synopsys.com`、`*.globalprotect.com`、`*.paloaltonetworks.com`）与自建域（`*.kiri.homes`、`*.openkiri.zip`）及 IP 自动免 FakeIP + 路由直连 + 内核 `mi_direct_ip` ipset 绕过。
 - **局域网绕过设备白名单**（`bypass.mac` / `bypass.ip`，`mibox` 菜单 `8` 可管理）：保留原 6 个 MAC + 3 个 IP，且自动探测保护 `petbroker` (`192.168.31.217`)。
+- **网易 UU 游戏加速器 (`uuplugin`) 零冲突**：无 `utun` 设备冲突；改用独立策略路由表 `table 178`（不抢占 `table 100`）；`mi_sb_*` 链首条即用 `-m mark ! --mark 0x0 -j RETURN` 礼让 `plugin_PREROUTING` / UU 已打标游戏机流量；放行 STUN/TURN (`3478/5349`) 与 `*.uu.163.com`、`42.99.140.232/32`。
+- **NAS IPv6 Cloudflare Tunnel (`cloudflared`) 免关代理直连**：移除全局 `ipv4_only`，在 DNS 规则中将 `argotunnel.com` / `cftunnel.com` / `cfargotunnel.com` 路由到 `dns_proxy` (DoH) 返回真实 SRV + 真实 IPv6 AAAA（AliDNS 会丢弃 `argotunnel.com` 的 AAAA），同时直连放行 `7844` 端口；其余代理域名仍为 IPv4 FakeIP + 空 AAAA (`NOERROR`) 无泄漏。

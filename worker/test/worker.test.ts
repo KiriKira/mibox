@@ -147,11 +147,15 @@ test('POST /convert merges dynamic node URIs + wildcard rules + VPN bypass and p
   const jsonStr = await res.text();
   const cfg = JSON.parse(jsonStr);
 
-  // Verify anti-double-tunnel & VPN rules are present
+  // Verify anti-double-tunnel, VPN, UU TURN, & Cloudflare Tunnel IPv6 rules
   const routeRules = cfg.route.rules as Array<Record<string, unknown>>;
-  assert.ok(routeRules.some((r) => Array.isArray(r.port) && r.port.includes(51820) && r.outbound === 'DIRECT'));
+  assert.ok(routeRules.some((r) => Array.isArray(r.port) && r.port.includes(51820) && r.port.includes(3478) && r.port.includes(7844) && r.outbound === 'DIRECT'));
   assert.ok(routeRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('137872.xyz') && r.outbound === 'DIRECT'));
   assert.ok(routeRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('globalprotect.com') && r.outbound === 'DIRECT'));
+  assert.equal(cfg.dns.strategy, undefined, 'global ipv4_only must NOT be set so IPv6 Cloudflare Tunnel AAAA works');
+  const dnsRules = cfg.dns.rules as Array<Record<string, unknown>>;
+  assert.ok(dnsRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('argotunnel.com') && r.server === 'dns_proxy'));
+  assert.ok(dnsRules.some((r) => Array.isArray(r.query_type) && r.query_type.includes('AAAA') && r.action === 'predefined' && r.rcode === 'NOERROR'));
 
   const hostBin = path.resolve(import.meta.dirname, '../../core/dist/sing-box-linux-amd64');
   if (fs.existsSync(hostBin)) {

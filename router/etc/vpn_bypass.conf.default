@@ -16,6 +16,10 @@
 *.globalprotect.com
 *.paloaltonetworks.com
 
+# 网易 UU 加速器插件（避免与游戏机 TURN/TUN 加速冲突）
+*.uu.163.com
+ps.res.netease.com
+
 # 自建 VPS IP
 103.136.187.119/32
 43.167.28.186/32
