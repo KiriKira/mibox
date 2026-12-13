@@ -108,6 +108,7 @@ type Service struct {
 	startedAt    time.Time
 
 	updateMu sync.Mutex
+	rulesMu  sync.Mutex
 	nowFunc  func() time.Time
 }
 

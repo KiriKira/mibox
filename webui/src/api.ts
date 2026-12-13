@@ -114,6 +114,59 @@ export interface SystemStatus {
   bypass_ips: string[];
 }
 
+export interface ParsedRuleLine {
+  lineNo: number;
+  raw: string;
+  enabled: boolean;
+  type: string;
+  value: string;
+  outbound: string;
+}
+
+export interface RulesResponse {
+  path: string;
+  lines: string[];
+  rules: ParsedRuleLine[];
+}
+
+export interface RulesetCatalogItem {
+  tag: string;
+  aliases: string[];
+  source: string;
+  path: string;
+  localFile: string;
+  kind: 'domain' | 'ip';
+  category: string;
+  label: string;
+  builtin: boolean;
+}
+
+export interface RulesetsResponse {
+  sets: RulesetCatalogItem[];
+}
+
+export interface SystemUpdateResponse {
+  ok: boolean;
+  output: string;
+  duration_ms: number;
+  error?: string;
+}
+
+export type RuleInputType =
+  | 'RULE-SET'
+  | 'DOMAIN-SUFFIX'
+  | 'DOMAIN'
+  | 'DOMAIN-KEYWORD'
+  | 'WILDCARD'
+  | 'IP-CIDR';
+
+export interface PendingRule {
+  type: RuleInputType;
+  value: string;
+  outbound: string;
+  nonce: number;
+}
+
 const SECRET_KEY = 'mi_singbox_secret';
 
 export function getSecret(): string {
@@ -163,12 +216,41 @@ export async function apiFetch<T = unknown>(path: string, init: RequestInit = {}
     try {
       const parsed = JSON.parse(text);
       msg = parsed.error || parsed.message || msg;
+      if (parsed.output) {
+        msg = `${msg}\n${parsed.output}`;
+      }
     } catch {
       // keep raw text
     }
     throw new Error(msg);
   }
   return text ? (JSON.parse(text) as T) : (undefined as T);
+}
+
+export function getRules(): Promise<RulesResponse> {
+  return apiFetch<RulesResponse>('/api/system/rules');
+}
+
+export function putRules(lines: string[]): Promise<RulesResponse> {
+  return apiFetch<RulesResponse>('/api/system/rules', {
+    method: 'PUT',
+    body: JSON.stringify({ lines }),
+  });
+}
+
+export function getRulesets(): Promise<RulesetsResponse> {
+  return apiFetch<RulesetsResponse>('/api/system/rulesets');
+}
+
+export function runUpdate(): Promise<SystemUpdateResponse> {
+  return apiFetch<SystemUpdateResponse>('/api/system/update', {
+    method: 'POST',
+  });
+}
+
+export async function getProxies(): Promise<Record<string, ProxyInfo>> {
+  const res = await apiFetch<{ proxies?: Record<string, ProxyInfo> }>('/proxies');
+  return res?.proxies || {};
 }
 
 export function wsUrl(path: string, params: Record<string, string> = {}): string {

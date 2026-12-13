@@ -1,17 +1,19 @@
-import { useEffect, useState, useCallback } from 'preact/hooks';
-import { apiFetch, AuthError, getSecret, setSecret, SystemStatus } from './api';
+import { useEffect, useState, useCallback, useRef } from 'preact/hooks';
+import { apiFetch, AuthError, getSecret, PendingRule, setSecret, SystemStatus } from './api';
 import { OverviewTab } from './components/OverviewTab';
 import { ProxiesTab } from './components/ProxiesTab';
 import { ConnectionsTab } from './components/ConnectionsTab';
+import { RulesTab } from './components/RulesTab';
 import { StatsTab } from './components/StatsTab';
 import { SystemTab } from './components/SystemTab';
 
-type TabKey = 'overview' | 'proxies' | 'connections' | 'stats' | 'system';
+type TabKey = 'overview' | 'proxies' | 'connections' | 'rules' | 'stats' | 'system';
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'overview', label: '概览' },
   { key: 'proxies', label: '节点' },
   { key: 'connections', label: '连接' },
+  { key: 'rules', label: '规则' },
   { key: 'stats', label: '流量统计' },
   { key: 'system', label: '日志与系统' },
 ];
@@ -25,6 +27,22 @@ export function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [online, setOnline] = useState(true);
   const [errMsg, setErrMsg] = useState('');
+  const [pendingRule, setPendingRule] = useState<PendingRule | null>(null);
+  const pendingNonceRef = useRef(0);
+
+  const handleQuickAddRule = useCallback((host: string, outbound: string) => {
+    setPendingRule({
+      type: 'DOMAIN-SUFFIX',
+      value: host,
+      outbound: outbound || '🚀 节点选择',
+      nonce: ++pendingNonceRef.current,
+    });
+    setTab('rules');
+  }, []);
+
+  const handleConsumePendingRule = useCallback(() => {
+    setPendingRule(null);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -152,7 +170,18 @@ export function App() {
       <main>
         {tab === 'overview' && <OverviewTab status={status} onRefreshStatus={fetchStatus} onAuthError={() => setNeedAuth(true)} />}
         {tab === 'proxies' && <ProxiesTab onAuthError={() => setNeedAuth(true)} />}
-        {tab === 'connections' && <ConnectionsTab onAuthError={() => setNeedAuth(true)} />}
+        {tab === 'connections' && (
+          <ConnectionsTab onAuthError={() => setNeedAuth(true)} onQuickAddRule={handleQuickAddRule} />
+        )}
+        {tab === 'rules' && (
+          <RulesTab
+            status={status}
+            onRefreshStatus={fetchStatus}
+            onAuthError={() => setNeedAuth(true)}
+            pendingRule={pendingRule}
+            onConsumePendingRule={handleConsumePendingRule}
+          />
+        )}
         {tab === 'stats' && <StatsTab onRefreshStatus={fetchStatus} onAuthError={() => setNeedAuth(true)} />}
         {tab === 'system' && <SystemTab status={status} onAuthError={() => setNeedAuth(true)} />}
       </main>

@@ -3,6 +3,8 @@ package trafficstats
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	C "github.com/sagernet/sing-box/constant"
 
@@ -39,6 +42,9 @@ func (s *Service) SystemRouter(modeGetter func() string, modeListGetter func() [
 	r.Get("/status", s.handleSystemStatus(modeGetter, modeListGetter))
 	r.Post("/reload", s.handleSystemReload)
 	r.Post("/update", s.handleSystemUpdate)
+	r.Get("/rules", s.handleGetRules)
+	r.Put("/rules", s.handlePutRules)
+	r.Get("/rulesets", s.handleGetRulesets)
 	return r
 }
 
@@ -410,4 +416,258 @@ func (s *Service) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
 		"output":      string(out),
 		"duration_ms": durMs,
 	})
+}
+
+const (
+	maxCustomRuleLines   = 5000
+	maxCustomRuleLineLen = 512
+)
+
+type ParsedRuleLine struct {
+	LineNo   int    `json:"lineNo"`
+	Raw      string `json:"raw"`
+	Enabled  bool   `json:"enabled"`
+	Type     string `json:"type"`
+	Value    string `json:"value"`
+	Outbound string `json:"outbound"`
+}
+
+var knownRuleTypes = map[string]struct{}{
+	"RULE-SET":        {},
+	"GEOSITE":         {},
+	"GEOIP":           {},
+	"DOMAIN":          {},
+	"DOMAIN-SUFFIX":   {},
+	"DOMAIN-KEYWORD":  {},
+	"DOMAIN-REGEX":    {},
+	"DOMAIN-WILDCARD": {},
+	"WILDCARD":        {},
+	"IP-CIDR":         {},
+	"IP-CIDR6":        {},
+	"IP":              {},
+}
+
+func parseRuleLine(lineNo int, raw string) ParsedRuleLine {
+	res := ParsedRuleLine{
+		LineNo: lineNo,
+		Raw:    raw,
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return res
+	}
+
+	commented := false
+	body := trimmed
+	if strings.HasPrefix(body, "#") {
+		commented = true
+		body = strings.TrimSpace(strings.TrimPrefix(body, "#"))
+	} else {
+		if idx := strings.Index(body, "#"); idx >= 0 {
+			body = strings.TrimSpace(body[:idx])
+		}
+	}
+	body = strings.TrimSpace(strings.TrimPrefix(body, "- "))
+	if body == "" {
+		return res
+	}
+
+	parts := strings.Split(body, ",")
+	if len(parts) < 3 {
+		return res
+	}
+	rType := strings.ToUpper(strings.TrimSpace(parts[0]))
+	rVal := strings.TrimSpace(parts[1])
+	rOut := strings.TrimSpace(parts[2])
+	if rType == "" || rVal == "" || rOut == "" {
+		return res
+	}
+	if commented {
+		// Only mark commented lines as disabled rules if they start with a recognized rule directive.
+		if _, ok := knownRuleTypes[rType]; !ok {
+			return res
+		}
+		res.Enabled = false
+	} else {
+		res.Enabled = true
+	}
+	res.Type = rType
+	res.Value = rVal
+	res.Outbound = rOut
+	return res
+}
+
+func parseRuleLines(lines []string) []ParsedRuleLine {
+	out := make([]ParsedRuleLine, len(lines))
+	for i, raw := range lines {
+		out[i] = parseRuleLine(i+1, raw)
+	}
+	return out
+}
+
+func (s *Service) customRulesPath() string {
+	if s.bypassDir == "" {
+		return ""
+	}
+	return filepath.Join(s.bypassDir, "custom_rules.conf")
+}
+
+func (s *Service) rulesetsCatalogPath() string {
+	if s.path != "" {
+		return filepath.Join(filepath.Dir(s.path), "rulesets.json")
+	}
+	if s.bypassDir != "" {
+		return filepath.Join(filepath.Dir(s.bypassDir), "data", "rulesets.json")
+	}
+	return filepath.Join("data", "rulesets.json")
+}
+
+func readRawLines(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	if len(data) == 0 {
+		return []string{}, nil
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	text = strings.TrimSuffix(text, "\n")
+	if text == "" {
+		return []string{}, nil
+	}
+	return strings.Split(text, "\n"), nil
+}
+
+func validateRuleLines(lines []string) error {
+	if len(lines) > maxCustomRuleLines {
+		return fmt.Errorf("too many lines: %d (max %d)", len(lines), maxCustomRuleLines)
+	}
+	for i, line := range lines {
+		if !utf8.ValidString(line) {
+			return fmt.Errorf("line %d: invalid UTF-8", i+1)
+		}
+		if len(line) > maxCustomRuleLineLen {
+			return fmt.Errorf("line %d: exceeds max length %d", i+1, maxCustomRuleLineLen)
+		}
+		for _, r := range line {
+			if (r < 0x20 && r != '\t') || r == 0x7f {
+				return fmt.Errorf("line %d: contains control character 0x%02x", i+1, r)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) handleGetRules(w http.ResponseWriter, r *http.Request) {
+	p := s.customRulesPath()
+	if p == "" {
+		render.Status(r, http.StatusNotImplemented)
+		render.JSON(w, r, render.M{"error": "bypass_dir not configured"})
+		return
+	}
+	s.rulesMu.Lock()
+	lines, err := readRawLines(p)
+	s.rulesMu.Unlock()
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, render.M{"error": err.Error()})
+		return
+	}
+	render.JSON(w, r, render.M{
+		"path":  p,
+		"lines": lines,
+		"rules": parseRuleLines(lines),
+	})
+}
+
+func (s *Service) handlePutRules(w http.ResponseWriter, r *http.Request) {
+	p := s.customRulesPath()
+	if p == "" {
+		render.Status(r, http.StatusNotImplemented)
+		render.JSON(w, r, render.M{"error": "bypass_dir not configured"})
+		return
+	}
+	var body struct {
+		Lines []string `json:"lines"`
+	}
+	if err := render.DecodeJSON(r.Body, &body); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, render.M{"error": "invalid json"})
+		return
+	}
+	if body.Lines == nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, render.M{"error": "lines field is required"})
+		return
+	}
+	if err := validateRuleLines(body.Lines); err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, render.M{"error": err.Error()})
+		return
+	}
+
+	s.rulesMu.Lock()
+	defer s.rulesMu.Unlock()
+
+	if err := os.MkdirAll(s.bypassDir, 0o755); err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, render.M{"error": err.Error()})
+		return
+	}
+	tmp, err := os.CreateTemp(s.bypassDir, ".custom_rules-*.tmp")
+	if err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, render.M{"error": err.Error()})
+		return
+	}
+	tmpPath := tmp.Name()
+	var content string
+	if len(body.Lines) > 0 {
+		content = strings.Join(body.Lines, "\n") + "\n"
+	}
+	_, writeErr := tmp.WriteString(content)
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		err := writeErr
+		if err == nil {
+			err = syncErr
+		}
+		if err == nil {
+			err = closeErr
+		}
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, render.M{"error": err.Error()})
+		return
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, p); err != nil {
+		_ = os.Remove(tmpPath)
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, render.M{"error": err.Error()})
+		return
+	}
+
+	render.JSON(w, r, render.M{
+		"ok":    true,
+		"path":  p,
+		"lines": body.Lines,
+		"rules": parseRuleLines(body.Lines),
+	})
+}
+
+func (s *Service) handleGetRulesets(w http.ResponseWriter, r *http.Request) {
+	p := s.rulesetsCatalogPath()
+	data, err := os.ReadFile(p)
+	if err != nil || len(data) == 0 || !json.Valid(data) {
+		render.JSON(w, r, render.M{"sets": []any{}})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }

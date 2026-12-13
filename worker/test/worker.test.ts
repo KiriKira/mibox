@@ -4,11 +4,42 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 
-import { buildSingboxConfig } from '../src/builder.ts';
+import { buildSingboxConfig, buildSingboxConfigWithMeta } from '../src/builder.ts';
 import worker from '../src/index.ts';
 import { applyMultiplex, parseNodeUriEntry, parseSubscription } from '../src/parser.ts';
 import { compileRuleLines, extractProxyNodeBypasses } from '../src/rules.ts';
+import { BUILTIN_RULESETS, RULESET_CATALOG } from '../src/rulesets.ts';
+
+function makeMinimalSrs(): Buffer {
+  // Magic "SRS" + version 1 + zlib(uvarint 0 rules)
+  return Buffer.concat([Buffer.from([0x53, 0x52, 0x53, 0x01]), zlib.deflateSync(Buffer.from([0x00]))]);
+}
+
+function runSingboxCheckWithLocalSrs(cfg: Record<string, unknown>): void {
+  const hostBin = path.resolve(import.meta.dirname, '../../core/dist/sing-box-linux-amd64');
+  if (!fs.existsSync(hostBin)) return;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mi-sb-test-'));
+  const rsDir = path.join(tmpDir, 'ruleset');
+  fs.mkdirSync(rsDir, { recursive: true });
+  const srsBytes = makeMinimalSrs();
+  const routeObj = cfg.route as { rule_set?: Array<{ path?: string }> };
+  for (const rs of routeObj.rule_set || []) {
+    if (rs.path) {
+      const target = path.resolve(tmpDir, rs.path);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, srsBytes);
+    }
+  }
+  const cfgPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+  try {
+    execFileSync(hostBin, ['check', '-D', tmpDir, '-c', cfgPath], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 test('parseSubscription parses Clash YAML (flow + block) and filters unsupported types', () => {
   const clashYaml = `
@@ -299,15 +330,189 @@ test('POST /convert merges dynamic node URIs + wildcard rules + VPN bypass and p
   assert.ok(fallbackFakeipIdx === respondCnipIdx + 1, 'fallback FakeIP A rule must immediately follow cnip respond');
   assert.ok(fallbackAaaaIdx === fallbackFakeipIdx + 1, 'fallback AAAA NOERROR must follow fallback FakeIP A rule');
 
-  const hostBin = path.resolve(import.meta.dirname, '../../core/dist/sing-box-linux-amd64');
-  if (fs.existsSync(hostBin)) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mi-sb-test-'));
-    const cfgPath = path.join(tmpDir, 'config.json');
-    fs.writeFileSync(cfgPath, jsonStr);
-    try {
-      execFileSync(hostBin, ['check', '-D', tmpDir, '-c', cfgPath], { stdio: 'pipe' });
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+  // All rule_set entries must be local binary (never type: "remote")
+  const ruleSets = cfg.route.rule_set as Array<Record<string, unknown>>;
+  assert.equal(ruleSets.length, BUILTIN_RULESETS.length);
+  assert.ok(ruleSets.every((rs) => rs.type === 'local' && rs.format === 'binary'));
+
+  runSingboxCheckWithLocalSrs(cfg);
+});
+
+test('compileRuleLines supports RULE-SET / GEOSITE / GEOIP with whitelist, dedupe, order, and DNS sync rules', () => {
+  const compiled = compileRuleLines([
+    'DOMAIN,*.plex.tv,DIRECT',
+    'RULE-SET,bilibili,DIRECT,no-resolve',
+    'GEOSITE,bili,DIRECT', // alias dedupe with bilibili+DIRECT
+    'GEOSITE,category-ads-all,REJECT',
+    'GEOIP,private,DIRECT,no-resolve', // IP-kind: MUST NOT enter dns.rules
+    'RULE-SET,privateip,DIRECT', // dedupe with GEOIP,private,DIRECT
+    'RULE-SET,tiktok,🚀 节点选择', // non-DIRECT domain set: must not enter directDnsRuleSets
+    'RULE-SET,tiktok,DIRECT', // later DIRECT after earlier proxy: first-match-wins keeps out of directDnsRuleSets
+    'RULE-SET,microsoft,🪟 微软服务', // unknown tag -> skipped + warning
+    'GEOSITE,cnip,DIRECT', // IP set used with GEOSITE -> kind mismatch -> skipped + warning
+    'GEOIP,bilibili,DIRECT', // domain set used with GEOIP -> kind mismatch -> skipped + warning
+    'RULE-SET,未知集,DIRECT', // unicode unknown tag -> warning
+    'DOMAIN-SUFFIX,windows.com,🪟 微软服务',
+  ]);
+
+  // Preserve exact declaration order across wildcard, RULE-SET, and DOMAIN-SUFFIX
+  assert.deepEqual(compiled.routeRules, [
+    { domain_suffix: ['plex.tv'], outbound: 'DIRECT' },
+    { rule_set: ['bilibili'], outbound: 'DIRECT' },
+    { rule_set: ['ads'], outbound: 'REJECT' },
+    { rule_set: ['privateip'], outbound: 'DIRECT' },
+    { rule_set: ['tiktok'], outbound: '🚀 节点选择' },
+    { rule_set: ['tiktok'], outbound: 'DIRECT' },
+    { domain_suffix: ['windows.com'], outbound: '🪟 微软服务' },
+  ]);
+
+  assert.deepEqual(compiled.referencedRuleSets, ['bilibili', 'ads', 'privateip', 'tiktok']);
+  assert.deepEqual(compiled.directDnsRuleSets, ['bilibili'], 'only domain+DIRECT first-match sets enter DNS direct');
+  assert.ok(!compiled.directDnsRuleSets.includes('privateip'), 'IP rule-set must never enter DNS');
+  assert.equal(compiled.warnings.length, 4);
+  assert.ok(compiled.warnings.some((w) => w.includes('microsoft')));
+  assert.ok(compiled.warnings.some((w) => w.includes('cnip')));
+  assert.ok(compiled.warnings.some((w) => w.includes('bilibili')));
+});
+
+test('POST /convert injects custom RULE-SETs into local rule_set + DNS (domain+DIRECT only), emits warnings header, and passes sing-box check', async () => {
+  const req = new Request('https://sub.example.workers.dev/convert?token=secret123', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nodes: ['trojan://pw@hk1.example.com:443?sni=hk1.example.com#HK-1'],
+      custom_rules: [
+        'RULE-SET,bilibili,DIRECT',
+        'RULE-SET,ads,REJECT',
+        'GEOIP,private,DIRECT,no-resolve',
+        'RULE-SET,nonexistent-set,DIRECT',
+        'RULE-SET,微软全集,🪟 微软服务',
+      ],
+      include_default_rules: false,
+    }),
+  });
+
+  const res = await worker.fetch(req, { ACCESS_TOKEN: 'secret123' });
+  assert.equal(res.status, 200);
+
+  const warningsHeader = res.headers.get('X-Rule-Warnings');
+  assert.ok(warningsHeader, 'X-Rule-Warnings header must be set for unknown rule-set tags');
+  const parsedWarnings = JSON.parse(warningsHeader!) as string[];
+  assert.equal(parsedWarnings.length, 2);
+
+  const reqSetsHeader = res.headers.get('X-Required-Rulesets') || '';
+  const reqTags = reqSetsHeader.split(',');
+  assert.ok(reqTags.includes('bilibili'));
+  assert.ok(reqTags.includes('ads'));
+  assert.ok(reqTags.includes('privateip'));
+  assert.ok(!reqTags.includes('nonexistent-set'));
+
+  const cfg = JSON.parse(await res.text());
+  const ruleSets = cfg.route.rule_set as Array<{ tag: string; type: string; path: string }>;
+  assert.ok(ruleSets.every((rs) => rs.type === 'local'));
+  assert.ok(ruleSets.some((rs) => rs.tag === 'bilibili' && rs.path === './ruleset/bilibili.srs'));
+  assert.ok(ruleSets.some((rs) => rs.tag === 'ads' && rs.path === './ruleset/ads.srs'));
+  assert.ok(ruleSets.some((rs) => rs.tag === 'privateip' && rs.path === './ruleset/privateip.srs'));
+  assert.ok(!ruleSets.some((rs) => rs.tag === 'nonexistent-set'));
+
+  const dnsRules = cfg.dns.rules as Array<Record<string, unknown>>;
+  assert.ok(
+    dnsRules.some((r) => Array.isArray(r.rule_set) && r.rule_set.includes('bilibili') && r.server === 'dns_direct'),
+    'domain+DIRECT custom rule-set must be synced to dns.rules'
+  );
+  assert.ok(
+    !dnsRules.some((r) => Array.isArray(r.rule_set) && r.rule_set.includes('privateip')),
+    'IP-kind rule-set must never be injected into dns.rules'
+  );
+  assert.ok(
+    !dnsRules.some((r) => Array.isArray(r.rule_set) && r.rule_set.includes('ads')),
+    'non-DIRECT rule-set must not be injected into dns_direct'
+  );
+
+  // Verify real sing-box check passes with local binary .srs files
+  runSingboxCheckWithLocalSrs(cfg);
+});
+
+test('GET /sets and GET /ruleset/:tag.srs return catalog and proxy binary SRS with fallback', async () => {
+  // 1. /sets catalog
+  const setsRes = await worker.fetch(new Request('https://sub.example.workers.dev/sets?token=secret123'), {
+    ACCESS_TOKEN: 'secret123',
+  });
+  assert.equal(setsRes.status, 200);
+  const setsBody = (await setsRes.json()) as {
+    sources: Record<string, unknown>;
+    sets: Array<{ tag: string; kind: string; label: string }>;
+    downloads: Array<{ tag: string; localFile: string; proxyPath: string }>;
+  };
+  assert.ok(setsBody.sources.dustinwin);
+  assert.equal(setsBody.sets.length, RULESET_CATALOG.length);
+  assert.equal(setsBody.downloads.length, BUILTIN_RULESETS.length);
+  assert.ok(setsBody.sets.some((s) => s.tag === 'bilibili' && s.kind === 'domain'));
+  assert.ok(setsBody.sets.some((s) => s.tag === 'privateip' && s.kind === 'ip'));
+
+  // 2. /sets?tags=bilibili,privateip
+  const filteredRes = await worker.fetch(
+    new Request('https://sub.example.workers.dev/sets?token=secret123&tags=bilibili,privateip,unknown'),
+    { ACCESS_TOKEN: 'secret123' }
+  );
+  const filteredBody = (await filteredRes.json()) as { downloads: Array<{ tag: string }> };
+  assert.deepEqual(
+    filteredBody.downloads.map((d) => d.tag),
+    ['bilibili', 'privateip']
+  );
+
+  // 3. /ruleset/:tag.srs unknown -> 404
+  const notFoundRes = await worker.fetch(
+    new Request('https://sub.example.workers.dev/ruleset/does-not-exist.srs?token=secret123'),
+    { ACCESS_TOKEN: 'secret123' }
+  );
+  assert.equal(notFoundRes.status, 404);
+
+  // 4. /ruleset/bilibili.srs primary fails -> falls back to raw.githubusercontent.com
+  const origFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  const validSrs = makeMinimalSrs();
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    seenUrls.push(u);
+    if (u.includes('jsdelivr')) {
+      return new Response('upstream error', { status: 503 });
     }
+    return new Response(new Uint8Array(validSrs), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const srsRes = await worker.fetch(
+      new Request('https://sub.example.workers.dev/ruleset/bilibili.srs?token=secret123'),
+      { ACCESS_TOKEN: 'secret123' }
+    );
+    assert.equal(srsRes.status, 200);
+    assert.equal(srsRes.headers.get('Content-Type'), 'application/octet-stream');
+    assert.equal(srsRes.headers.get('X-Ruleset-Source'), 'fallback');
+    assert.equal(seenUrls.length, 2);
+    assert.ok(seenUrls[1].includes('raw.githubusercontent.com'));
+    const bytes = new Uint8Array(await srsRes.arrayBuffer());
+    assert.equal(bytes[0], 0x53);
+    assert.equal(bytes[1], 0x52);
+    assert.equal(bytes[2], 0x53);
+  } finally {
+    globalThis.fetch = origFetch;
   }
+
+  // Ensure buildSingboxConfigWithMeta stays aligned with buildSingboxConfig
+  const meta = buildSingboxConfigWithMeta({
+    airportNodes: [{ type: 'trojan', tag: 'T1', server: 't.example.com', server_port: 443, password: 'x' }],
+    customRuleLines: ['RULE-SET,ads,REJECT'],
+    includeDefaultRules: false,
+  });
+  assert.equal(meta.warnings.length, 0);
+  assert.ok(meta.requiredRulesets.some((r) => r.tag === 'ads'));
+  assert.deepEqual(
+    meta.config,
+    buildSingboxConfig({
+      airportNodes: [{ type: 'trojan', tag: 'T1', server: 't.example.com', server_port: 443, password: 'x' }],
+      customRuleLines: ['RULE-SET,ads,REJECT'],
+      includeDefaultRules: false,
+    })
+  );
 });

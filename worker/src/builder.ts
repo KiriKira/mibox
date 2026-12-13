@@ -1,5 +1,6 @@
 import { applyMultiplex, deduplicateTags, type CustomNodeInput, type MuxPolicy, type SingboxOutbound } from './parser.ts';
 import { compileDirectBypassEntries, compileRuleLines, extractProxyNodeBypasses } from './rules.ts';
+import { BUILTIN_RULESETS, getRulesetByTag, type RulesetEntry } from './rulesets.ts';
 
 export interface BuildConfigOptions {
   airportNodes: SingboxOutbound[];
@@ -20,31 +21,18 @@ export interface BuildConfigOptions {
   statsEnabled?: boolean;
 }
 
+export interface BuildConfigResult {
+  config: Record<string, unknown>;
+  warnings: string[];
+  requiredRulesets: RulesetEntry[];
+}
+
 const REGION_DEFS: Array<{ tag: string; re: RegExp }> = [
   { tag: '🇭🇰 香港节点', re: /香港|HK|Hong\s*Kong|🇭🇰/i },
   { tag: '🇹🇼 台湾节点', re: /台湾|台灣|TW|Taiwan|Taipei|🇹🇼/i },
   { tag: '🇯🇵 日本节点', re: /日本|JP|Japan|Tokyo|Osaka|🇯🇵/i },
   { tag: '🇸🇬 新加坡节点', re: /新加坡|狮城|SG|Singapore|🇸🇬/i },
   { tag: '🇺🇸 美国节点', re: /美国|美國|US|United\s*States|Los\s*Angeles|San\s*Jose|Seattle|🇺🇸/i },
-];
-
-const RULESET_LIST: Array<{ tag: string; file: string; detour: string }> = [
-  { tag: 'private', file: 'private.srs', detour: 'DIRECT' },
-  { tag: 'cn', file: 'cn.srs', detour: 'DIRECT' },
-  { tag: 'cnip', file: 'cnip.srs', detour: 'DIRECT' },
-  { tag: 'ai', file: 'ai.srs', detour: '🚀 节点选择' },
-  { tag: 'youtube', file: 'youtube.srs', detour: '🚀 节点选择' },
-  { tag: 'netflix', file: 'netflix.srs', detour: '🚀 节点选择' },
-  { tag: 'netflixip', file: 'netflixip.srs', detour: '🚀 节点选择' },
-  { tag: 'telegramip', file: 'telegramip.srs', detour: '🚀 节点选择' },
-  { tag: 'media', file: 'media.srs', detour: '🚀 节点选择' },
-  { tag: 'mediaip', file: 'mediaip.srs', detour: '🚀 节点选择' },
-  { tag: 'google-cn', file: 'google-cn.srs', detour: 'DIRECT' },
-  { tag: 'apple-cn', file: 'apple-cn.srs', detour: 'DIRECT' },
-  { tag: 'microsoft-cn', file: 'microsoft-cn.srs', detour: 'DIRECT' },
-  { tag: 'games-cn', file: 'games-cn.srs', detour: 'DIRECT' },
-  { tag: 'games', file: 'games.srs', detour: '🚀 节点选择' },
-  { tag: 'proxy', file: 'proxy.srs', detour: '🚀 节点选择' },
 ];
 
 /** Migrated from ShellCrash fake_ip_filter + fake_ip_filter.list (clean, without broken `*`) */
@@ -224,10 +212,7 @@ function uniqueStrings(lists: string[][]): string[] {
   return [...s];
 }
 
-export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unknown> {
-  const rulesetBase = (
-    opts.rulesetBaseUrl || 'https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset'
-  ).replace(/\/+$/, '');
+export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfigResult {
   const clientSubnet = opts.clientSubnet || '116.228.111.0/24';
 
   const customList = opts.customNodes || [];
@@ -430,6 +415,25 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
     userBypass.regexes,
     compiledRules.directDnsRegexes,
   ]);
+  // Double-check only domain-kind rule-sets ever enter dns.rules
+  const dnsDirectRuleSets = compiledRules.directDnsRuleSets.filter(
+    (tag) => getRulesetByTag(tag)?.kind === 'domain'
+  );
+
+  // Assemble local rule_set list: 16 built-in sets (order preserved) + any on-demand custom rule-sets
+  const requiredRulesets: RulesetEntry[] = [];
+  const includedTags = new Set<string>();
+  for (const rs of BUILTIN_RULESETS) {
+    includedTags.add(rs.tag);
+    requiredRulesets.push(rs);
+  }
+  for (const tag of compiledRules.referencedRuleSets) {
+    if (includedTags.has(tag)) continue;
+    const entry = getRulesetByTag(tag);
+    if (!entry) continue;
+    includedTags.add(entry.tag);
+    requiredRulesets.push(entry);
+  }
 
   const routeRules: Record<string, unknown>[] = [
     // FakeIP connections already have Destination rewritten to FQDN (ip_version == 0) before route.rules,
@@ -487,7 +491,7 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
     { rule_set: ['proxy'], outbound: '🚀 节点选择' },
   ];
 
-  return {
+  const config: Record<string, unknown> = {
     log: {
       level: 'info',
       timestamp: true,
@@ -572,6 +576,7 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
         { domain: dnsDirectDomains, action: 'route', server: 'dns_direct' },
         { domain_suffix: dnsDirectSuffixes, action: 'route', server: 'dns_direct' },
         ...(dnsDirectRegexes.length > 0 ? [{ domain_regex: dnsDirectRegexes, action: 'route', server: 'dns_direct' }] : []),
+        ...(dnsDirectRuleSets.length > 0 ? [{ rule_set: dnsDirectRuleSets, action: 'route', server: 'dns_direct' }] : []),
         { clash_mode: 'Global', query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
         { clash_mode: 'Global', query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
         { rule_set: ['cn', 'private'], action: 'route', server: 'dns_direct' },
@@ -601,23 +606,13 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
       auto_detect_interface: false,
       final: '🐟 漏网之鱼',
       rules: routeRules,
-      rule_set: RULESET_LIST.map((rs) =>
-        (opts.rulesetMode || 'local') === 'remote'
-          ? {
-              tag: rs.tag,
-              type: 'remote',
-              format: 'binary',
-              url: `${rulesetBase}/${rs.file}`,
-              download_detour: rs.detour,
-              update_interval: '24h',
-            }
-          : {
-              tag: rs.tag,
-              type: 'local',
-              format: 'binary',
-              path: `./ruleset/${rs.file}`,
-            }
-      ),
+      // Always use local binary rule_sets (pre-downloaded by update.sh); never type:"remote"
+      rule_set: requiredRulesets.map((rs) => ({
+        tag: rs.tag,
+        type: 'local',
+        format: 'binary',
+        path: `./ruleset/${rs.localFile}`,
+      })),
     },
     experimental: {
       clash_api: {
@@ -644,4 +639,14 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
       },
     },
   };
+
+  return {
+    config,
+    warnings: compiledRules.warnings,
+    requiredRulesets,
+  };
+}
+
+export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unknown> {
+  return buildSingboxConfigWithMeta(opts).config;
 }

@@ -1,14 +1,21 @@
 import type { SingboxOutbound } from './parser.ts';
+import { resolveRuleset } from './rulesets.ts';
 
 export interface CompiledRuleResult {
   routeRules: Record<string, unknown>[];
   directDnsDomains: string[];
   directDnsSuffixes: string[];
   directDnsRegexes: string[];
+  /** Custom domain-kind rule-sets routed to DIRECT / 🎯 全球直连 (safe to sync into dns.rules) */
+  directDnsRuleSets: string[];
   proxyDnsDomains: string[];
   proxyDnsSuffixes: string[];
   proxyDnsRegexes: string[];
   directIps: string[];
+  /** Canonical tags of all whitelisted rule-sets referenced by custom rules (in order of first appearance) */
+  referencedRuleSets: string[];
+  /** Non-fatal parser warnings (e.g., unknown RULE-SET/GEOSITE/GEOIP tags skipped) */
+  warnings: string[];
 }
 
 function escapeRegex(s: string): string {
@@ -75,10 +82,10 @@ function isCoveredBySuffix(value: string, suffixes: Set<string>): boolean {
 }
 
 /**
- * Parse Clash / ShellCrash / wildcard rule lines into ordered sing-box route rules
+ * Parse Clash / ShellCrash / wildcard / RULE-SET rule lines into ordered sing-box route rules
  * AND automatically extract DIRECT / proxy domain rules for FakeIP DNS routing!
  *
- * Supported formats (one per line, leading `- ` optional):
+ * Supported formats (one per line, leading `- ` optional, optional 4th segment like `no-resolve` ignored):
  *   DOMAIN,assets.plex.tv,🚀 节点选择
  *   DOMAIN,*.plex.tv,DIRECT               (auto-upgrades wildcard!)
  *   WILDCARD,vpn-*.synopsys.com,DIRECT
@@ -86,20 +93,27 @@ function isCoveredBySuffix(value: string, suffixes: Set<string>): boolean {
  *   DOMAIN-KEYWORD,gov.hk,🇭🇰 香港节点
  *   DOMAIN-REGEX,^time\..*\.com$,DIRECT
  *   IP-CIDR,103.136.187.119/32,DIRECT[,no-resolve]
- *   IP-CIDR6,240e::/32,DIRECT
+ *   IP-CIDR6,240e::/32,DIRECT[,no-resolve]
+ *   RULE-SET,microsoft-cn,DIRECT[,no-resolve]
+ *   GEOSITE,bilibili,DIRECT[,no-resolve]
+ *   GEOIP,cn,DIRECT[,no-resolve]
  */
 export function compileRuleLines(lines: string[]): CompiledRuleResult {
   const routeRules: Record<string, unknown>[] = [];
   const directDnsDomains = new Set<string>();
   const directDnsSuffixes = new Set<string>();
   const directDnsRegexes = new Set<string>();
+  const directDnsRuleSets = new Set<string>();
   const proxyDnsDomains = new Set<string>();
   const proxyDnsSuffixes = new Set<string>();
   const proxyDnsRegexes = new Set<string>();
   const directIps = new Set<string>();
+  const referencedRuleSets = new Set<string>();
+  const warnings: string[] = [];
   const seen = new Set<string>();
   // First-match-wins polarity tracking per (kind, value) so earlier overrides are not shadowed in DNS rules
   const claimedDnsKeys = new Set<string>();
+  const claimedRuleSetDnsTags = new Set<string>();
 
   const recordDnsRule = (
     kind: 'domain' | 'domain_suffix' | 'domain_regex',
@@ -123,7 +137,8 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
     }
   };
 
-  for (const rawLine of lines) {
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
     const line = rawLine.replace(/#.*$/, '').trim().replace(/^-\s*/, '').trim();
     if (!line) continue;
 
@@ -133,13 +148,38 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
     const type = parts[0].toUpperCase();
     const value = parts[1];
     const outbound = normalizeTargetOutbound(parts[2]);
+    // Optional 4th segment (e.g., `no-resolve`) is accepted and ignored.
     if (!value || !outbound) continue;
+
+    const isDirect = outbound === 'DIRECT' || outbound === '🎯 全球直连';
+
+    if (type === 'RULE-SET' || type === 'GEOSITE' || type === 'GEOIP') {
+      const kindFilter = type === 'GEOSITE' ? 'domain' : type === 'GEOIP' ? 'ip' : undefined;
+      const entry = resolveRuleset(value, kindFilter);
+      if (!entry) {
+        warnings.push(`unknown ${type} "${value}" skipped`);
+        continue;
+      }
+      const dedupeKey = `RULE-SET|${entry.tag}|${outbound}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      referencedRuleSets.add(entry.tag);
+      routeRules.push({ rule_set: [entry.tag], outbound });
+
+      // Only domain-kind rule-sets may enter dns.rules; IP-kind sets are strictly forbidden in dns.rules.
+      if (entry.kind === 'domain' && !claimedRuleSetDnsTags.has(entry.tag)) {
+        claimedRuleSetDnsTags.add(entry.tag);
+        if (isDirect) {
+          directDnsRuleSets.add(entry.tag);
+        }
+      }
+      continue;
+    }
 
     const dedupeKey = `${type}|${value.toLowerCase()}|${outbound}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-
-    const isDirect = outbound === 'DIRECT' || outbound === '🎯 全球直连';
 
     if (type === 'DOMAIN' || type === 'WILDCARD' || type === 'DOMAIN-WILDCARD') {
       const classified = classifyDomainPattern(value);
@@ -184,10 +224,13 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
     directDnsDomains: [...directDnsDomains],
     directDnsSuffixes: [...directDnsSuffixes],
     directDnsRegexes: [...directDnsRegexes],
+    directDnsRuleSets: [...directDnsRuleSets],
     proxyDnsDomains: [...proxyDnsDomains],
     proxyDnsSuffixes: [...proxyDnsSuffixes],
     proxyDnsRegexes: [...proxyDnsRegexes],
     directIps: [...directIps],
+    referencedRuleSets: [...referencedRuleSets],
+    warnings,
   };
 }
 
