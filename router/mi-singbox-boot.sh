@@ -17,7 +17,7 @@ done
 
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# 2. 小米 SSH 软固化（平滑接管原 ShellCrash 的 autoSSH，不动 petbroker）
+# 2. 小米 SSH 软固化（接管原 ShellCrash autoSSH，不动 petbroker）
 ensure_ssh() {
     [ "$(uci -c /usr/share/xiaoqiang get xiaoqiang_version.version.CHANNEL 2>/dev/null)" != "stable" ] && {
         uci -c /usr/share/xiaoqiang set xiaoqiang_version.version.CHANNEL='stable'
@@ -37,7 +37,15 @@ ensure_ssh() {
     [ -s "$BASE_DIR/etc/authorized_keys" ] && ln -sf "$BASE_DIR/etc/authorized_keys" /etc/dropbear/authorized_keys
 }
 
-# 3. 确保 procd 服务脚本与 mibox TUI 快捷命令存在
+# 3. 闪存减写（接管原 ShellCrash auto_clean；/data 仅 9.4M 且常年 98% 满）
+flash_save() {
+    rm -rf /data/etc_bak /data/usr/log /data/usr/sec_cfg
+    /etc/init.d/stat_points stop >/dev/null 2>&1
+    /etc/init.d/stat_points disable >/dev/null 2>&1
+    sed -i '\#/logrotate#{ /^[[:space:]]*#/!s/^/#mi-flash-save / }; \#/sec_cfg_bak#{ /^[[:space:]]*#/!s/^/#mi-flash-save / }' /etc/crontabs/root 2>/dev/null
+}
+
+# 4. 确保 procd 服务脚本与 mibox TUI 快捷命令存在（兼容旧习惯：crash 同样呼出 mibox）
 ensure_install() {
     if [ -f "$INIT_SRC" ] && [ ! -f "$INIT_DST" ]; then
         cp -f "$INIT_SRC" "$INIT_DST"
@@ -47,8 +55,10 @@ ensure_install() {
         cat >> /etc/profile << 'EOF'
 export PATH="/data/other/mi-singbox/scripts:$PATH"
 alias mibox='/data/other/mi-singbox/scripts/mibox'
+alias crash='/data/other/mi-singbox/scripts/mibox'
 EOF
     fi
+    grep -q "alias crash=" /etc/profile 2>/dev/null || echo "alias crash='/data/other/mi-singbox/scripts/mibox'" >> /etc/profile
 }
 
 boot_main() {
@@ -56,6 +66,7 @@ boot_main() {
         sleep 3
     done
     ensure_ssh
+    flash_save
     ensure_install
 
     # 兼容用户自定义开机脚本
@@ -74,5 +85,6 @@ boot_main() {
 
 case "$1" in
     ssh) ensure_ssh ;;
+    flash) flash_save ;;
     *) boot_main & ;;
 esac

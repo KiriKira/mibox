@@ -174,21 +174,13 @@ cmd_bypass() {
     esac
 }
 
-cmd_rollback() {
-    echo "==> 正在停止 mi-singbox 并回滚至原 ShellCrash..."
+# 紧急停用：停止 sing-box 并撤掉全部透明代理规则，全屋恢复纯直连（重启后仍保持停用）
+cmd_off() {
+    echo "==> 紧急停用 mi-singbox，全屋恢复直连..."
     touch "$BASE_DIR/.disabled"
     "$INIT" stop 2>/dev/null || true
     "$FW" stop 2>/dev/null || true
-    uci set firewall.mi_singbox.enabled='0' 2>/dev/null || true
-    uci set firewall.ShellCrash.enabled='1' 2>/dev/null || true
-    uci commit firewall 2>/dev/null || true
-    if [ -x /etc/init.d/shellcrash ]; then
-        /etc/init.d/shellcrash enable 2>/dev/null || true
-        /etc/init.d/shellcrash start
-        echo "==> 已回滚到 ShellCrash。"
-    else
-        echo "警告: 未找到 /etc/init.d/shellcrash" >&2
-    fi
+    echo "==> 已停用。恢复请执行: mibox start"
 }
 
 # ---------------- 交互式 TUI ----------------
@@ -538,7 +530,7 @@ run_tui() {
         echo "  7) 防火墙、性能调优与一键测速"
         echo "  8) 局域网绕过设备白名单管理（MAC / IP）"
         echo "  9) 配置 Cloudflare Worker 地址与 Token"
-        echo "  s) 查看详细状态与防火墙计数   r) 一键回滚原 ShellCrash   0) 退出"
+        echo "  s) 查看详细状态与防火墙计数   x) 紧急停用（全屋直连）   0) 退出"
         echo ""
         printf "  请输入选项: "
         read -r choice
@@ -554,11 +546,11 @@ run_tui() {
             8) tui_bypass_menu ;;
             9) tui_worker_menu ;;
             s|S) cmd_status; pause_key ;;
-            r|R)
-                printf "  确认停用 mi-singbox 并切回原 ShellCrash？(y/N): "
+            x|X)
+                printf "  确认停用 mi-singbox 并让全屋直连？(y/N): "
                 read -r yn
                 if [ "$yn" = "y" ] || [ "$yn" = "Y" ]; then
-                    cmd_rollback
+                    cmd_off
                     pause_key
                 fi
                 ;;
@@ -585,9 +577,9 @@ case "$1" in
     status) cmd_status ;;
     fw-reload) "$FW" restart ;;
     bypass) shift; cmd_bypass "$@" ;;
-    rollback-shellcrash) cmd_rollback ;;
+    off) cmd_off ;;
     *)
-        echo "用法: mibox [start|stop|restart|reload|update|update-rules|tune|bench|status|fw-reload|bypass|rollback-shellcrash]"
+        echo "用法: mibox [start|stop|restart|reload|update|update-rules|tune|bench|status|fw-reload|bypass|off]"
         echo "直接运行 mibox 打开交互式 TUI 控制台。"
         exit 1
         ;;

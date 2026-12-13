@@ -15,7 +15,7 @@
 - **`router/`**：专为 BE6500 Pro 编写的极简管理脚本（`procd` + `iptables + ipset`）：
   - **TCP `REDIRECT` (:7892) + UDP `TPROXY` (:7893) + DNS 劫持 (:1053)**，零 TUN 开销；
   - **FakeIP (`198.18.0.0/15`) 全端口拦截 + 直连 IP `COMMON_PORTS` 过滤 + `cn_ip` ipset 放行**：域名访问非标端口全代理，BT/PT/P2P 随机端口与国内流量直走高通 PPE 硬件转发加速；
-  - 仅作用于 `br-lan`，不干扰 `br-miot` 与 `petbroker`；平滑接管小米 SSH 软固化，附带一键回滚 ShellCrash 命令。
+  - 仅作用于 `br-lan`，不干扰 `br-miot` 与 `petbroker`；接管小米 SSH 软固化与闪存减写，`mibox off` 紧急停用（全屋直连）。从 ShellCrash 迁移完成后可用 `uninstall-shellcrash.sh` 彻底卸载。
 - **`worker/`**：Cloudflare Worker 订阅转换服务（合并机场订阅 + 自建节点 + Multiplex 策略 + 自定义规则 + 本地 `.srs` 二进制规则集，配置从 3.6 MB 缩减至 ~25 KB）。部署说明见 [worker/README.md](worker/README.md)。
 
 ## 快速命令
@@ -51,5 +51,6 @@ mibox update-rules          # 更新本地 .srs 规则集与 cn_ip.txt
 mibox reload                # 校验并热重载配置 (SIGHUP)
 mibox bypass list           # 查看绕过白名单
 mibox bypass add <mac|ip>   # 添加绕过设备
-mibox rollback-shellcrash   # 紧急一键回滚到原 ShellCrash
+mibox off                  # 紧急停用透明代理（全屋直连，重启后仍停用；mibox start 恢复）
+# 另：输入 crash 等同于 mibox（兼容 ShellCrash 习惯）
 ```
