@@ -27,8 +27,8 @@ jobs:
       run:
         working-directory: worker
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -51,15 +51,15 @@ jobs:
       run:
         working-directory: webui
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: webui/package-lock.json
       - run: npm ci
       - run: npm run build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: webui-dist
           path: webui/dist
@@ -69,8 +69,8 @@ jobs:
     name: core · sing-box linux/arm64
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
           cache: false
@@ -80,7 +80,7 @@ jobs:
         run: ./core/build.sh
       - name: Verify binary
         run: file ./core/dist/sing-box-linux-arm64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sing-box-linux-arm64
           path: core/dist/sing-box-linux-arm64
@@ -91,12 +91,12 @@ jobs:
     needs: [worker, webui, core]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: webui-dist
           path: staging/webui/dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: sing-box-linux-arm64
           path: staging/core/dist
@@ -108,12 +108,12 @@ jobs:
           mkdir -p staging/bundle/core/dist staging/bundle/webui
           cp staging/core/dist/sing-box-linux-arm64 staging/bundle/core/dist/
           cp -a staging/webui/dist staging/bundle/webui/dist
-          (cd staging/bundle && find . -type f -exec sha256sum {} + | sort -k2 > SHA256SUMS)
+          (cd staging/bundle && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS)
           OUT="mibox-${GITHUB_SHA::8}.tar.gz"
           tar -C staging/bundle -czf "$OUT" .
           sha256sum "$OUT" | tee mibox.tar.gz.sha256
           echo "OUT=$OUT" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mibox-bundle
           path: |
@@ -140,8 +140,8 @@ jobs:
       run:
         working-directory: worker
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
