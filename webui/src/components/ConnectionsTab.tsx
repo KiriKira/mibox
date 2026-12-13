@@ -3,9 +3,28 @@ import { apiFetch, AuthError, ConnectionItem, ConnectionsSnapshot, formatBytes, 
 
 interface Props {
   onAuthError: () => void;
+  onQuickAddRule?: (host: string, outbound: string) => void;
 }
 
-export function ConnectionsTab({ onAuthError }: Props) {
+function isDomainHost(raw?: string): boolean {
+  const h = (raw || '').trim();
+  if (!h) return false;
+  if (h.includes(':')) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false;
+  return true;
+}
+
+function pickTargetOutbound(chains: string[]): string {
+  for (let i = chains.length - 1; i >= 0; i--) {
+    const name = (chains[i] || '').trim();
+    if (name && name !== 'GLOBAL' && name !== 'DIRECT') {
+      return name;
+    }
+  }
+  return '🚀 节点选择';
+}
+
+export function ConnectionsTab({ onAuthError, onQuickAddRule }: Props) {
   const [snap, setSnap] = useState<ConnectionsSnapshot | null>(null);
   const [paused, setPaused] = useState(false);
   const [query, setQuery] = useState('');
@@ -119,7 +138,10 @@ export function ConnectionsTab({ onAuthError }: Props) {
             ) : (
               list.slice(0, 200).map((c) => {
                 const host = c.metadata.host || c.metadata.destinationIP;
-                const leaf = c.chains?.[0] || '-';
+                const chains = c.chains || [];
+                const leaf = chains[0] || '-';
+                const isProxied = chains.length > 0 && !chains.includes('DIRECT');
+                const canAddRule = Boolean(onQuickAddRule && isProxied && isDomainHost(c.metadata.host));
                 return (
                   <tr key={c.id}>
                     <td class="trunc" title={`${host}:${c.metadata.destinationPort}\n规则: ${c.rule}`}>
@@ -128,13 +150,24 @@ export function ConnectionsTab({ onAuthError }: Props) {
                     </td>
                     <td class="mono" style={{ fontSize: 12 }}>{c.metadata.sourceIP}</td>
                     <td><span class="badge mono">{c.metadata.network.toUpperCase()}</span></td>
-                    <td class="trunc" title={(c.chains || []).join(' <- ')}>
+                    <td class="trunc" title={chains.join(' <- ')}>
                       <span class={`badge ${leaf === 'DIRECT' ? 'green' : 'accent'}`}>{leaf}</span>
                     </td>
                     <td class="num">{formatBytes(c.upload)}</td>
                     <td class="num">{formatBytes(c.download)}</td>
                     <td class="num">
-                      <button class="btn sm danger" onClick={() => closeOne(c.id)}>断开</button>
+                      <div style={{ display: 'inline-flex', gap: 6, justifyContent: 'flex-end' }}>
+                        {canAddRule && (
+                          <button
+                            class="btn sm"
+                            onClick={() => onQuickAddRule!(c.metadata.host.trim(), pickTargetOutbound(chains))}
+                            title={`为 ${c.metadata.host.trim()} 预填 DOMAIN-SUFFIX 规则`}
+                          >
+                            + 规则
+                          </button>
+                        )}
+                        <button class="btn sm danger" onClick={() => closeOne(c.id)}>断开</button>
+                      </div>
                     </td>
                   </tr>
                 );
