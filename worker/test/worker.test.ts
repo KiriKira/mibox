@@ -102,22 +102,39 @@ test('parseNodeUriEntry parses VLESS Reality (type=tcp, encoded alpn) and Hyster
   assert.deepEqual(hy2.obfs, { type: 'salamander', password: 'obfspw' });
 });
 
-test('compileRuleLines handles wildcards, ShellCrash aliases, IP-CIDR, and DIRECT DNS bypass', () => {
+test('compileRuleLines handles wildcards, ShellCrash aliases, IP-CIDR, and DIRECT/proxy DNS extraction with priority', () => {
   const compiled = compileRuleLines([
     '- DOMAIN,assets.plex.tv,🚀 节点选择',
     '- DOMAIN,*.plex.tv,DIRECT',
     'WILDCARD,vpn-*.corp.example.com,DIRECT',
+    'WILDCARD,api-*.proxy.example.com,🚀 节点选择',
     'DOMAIN-SUFFIX,openrouter.ai,🤖 人工智能',
+    'DOMAIN-SUFFIX,openrouter.ai,DIRECT',
+    'DOMAIN-SUFFIX,override-direct.example.com,DIRECT',
+    'DOMAIN-SUFFIX,override-direct.example.com,🚀 节点选择',
+    'DOMAIN,sub.override-direct.example.com,🚀 节点选择',
     'IP-CIDR,103.136.187.119,DIRECT,no-resolve',
   ]);
   assert.deepEqual(compiled.routeRules[0], { domain: ['assets.plex.tv'], outbound: '🚀 节点选择' });
   assert.deepEqual(compiled.routeRules[1], { domain_suffix: ['plex.tv'], outbound: 'DIRECT' });
   assert.deepEqual(compiled.routeRules[2], { domain_regex: ['^vpn-.*\\.corp\\.example\\.com$'], outbound: 'DIRECT' });
-  assert.deepEqual(compiled.routeRules[3], { domain_suffix: ['openrouter.ai'], outbound: '🤖 AI 平台' });
-  assert.deepEqual(compiled.routeRules[4], { ip_cidr: ['103.136.187.119/32'], outbound: 'DIRECT' });
+  assert.deepEqual(compiled.routeRules[3], { domain_regex: ['^api-.*\\.proxy\\.example\\.com$'], outbound: '🚀 节点选择' });
+  assert.deepEqual(compiled.routeRules[4], { domain_suffix: ['openrouter.ai'], outbound: '🤖 AI 平台' });
+  assert.deepEqual(compiled.routeRules[9], { ip_cidr: ['103.136.187.119/32'], outbound: 'DIRECT' });
   assert.ok(compiled.directDnsSuffixes.includes('plex.tv'));
   assert.ok(compiled.directDnsRegexes.includes('^vpn-.*\\.corp\\.example\\.com$'));
   assert.ok(!compiled.directDnsDomains.includes('assets.plex.tv'));
+
+  // Proxy DNS matchers
+  assert.ok(compiled.proxyDnsDomains.includes('assets.plex.tv'));
+  assert.ok(compiled.proxyDnsSuffixes.includes('openrouter.ai'));
+  assert.ok(compiled.proxyDnsRegexes.includes('^api-.*\\.proxy\\.example\\.com$'));
+
+  // First-match-wins deduplication between proxyDns* and directDns*
+  assert.ok(!compiled.directDnsSuffixes.includes('openrouter.ai'), 'earlier proxy rule must not be duplicated into directDnsSuffixes');
+  assert.ok(compiled.directDnsSuffixes.includes('override-direct.example.com'));
+  assert.ok(!compiled.proxyDnsSuffixes.includes('override-direct.example.com'), 'earlier DIRECT rule must not be overridden by later proxy rule');
+  assert.ok(!compiled.proxyDnsDomains.includes('sub.override-direct.example.com'), 'later proxy domain covered by earlier DIRECT suffix must be skipped');
 });
 
 test('extractProxyNodeBypasses auto-exempts proxy domains, shared airport parent domains, and IPs', () => {
@@ -180,10 +197,107 @@ test('POST /convert merges dynamic node URIs + wildcard rules + VPN bypass and p
   assert.ok(routeRules.some((r) => Array.isArray(r.port) && r.port.includes(51820) && r.port.includes(3478) && r.port.includes(7844) && r.outbound === 'DIRECT'));
   assert.ok(routeRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('137872.xyz') && r.outbound === 'DIRECT'));
   assert.ok(routeRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('globalprotect.com') && r.outbound === 'DIRECT'));
+  assert.ok(!routeRules.some((r) => r.action === 'resolve'), 'route.rules must NOT contain action=resolve');
+
+  // Verify fixed sniff rule (no 198.18.0.0/15, restricts to real-IP connections on common web/QUIC ports, 150ms timeout)
+  const sniffRule = routeRules.find((r) => r.action === 'sniff');
+  assert.ok(sniffRule, 'sniff rule must exist');
+  if (!sniffRule) throw new Error('sniff rule missing');
+  assert.equal(sniffRule.type, 'logical');
+  assert.equal(sniffRule.mode, 'and');
+  assert.equal(sniffRule.timeout, '150ms');
+  assert.equal(sniffRule.ip_cidr, undefined);
+  assert.ok(!JSON.stringify(sniffRule).includes('198.18.0.0/15'));
+  const sniffSubRules = sniffRule.rules as Array<Record<string, unknown>>;
+  assert.ok(sniffSubRules.some((r) => Array.isArray(r.port) && [80, 443, 8080, 8443].every((p) => (r.port as number[]).includes(p))));
+  assert.ok(sniffSubRules.some((r) => r.invert === true && Array.isArray(r.domain_suffix) && r.domain_suffix.includes('push.apple.com')));
+
+  // Verify Telegram domain suffixes routed to Telegram group
+  assert.ok(
+    routeRules.some(
+      (r) =>
+        Array.isArray(r.domain_suffix) &&
+        ['telegram.org', 't.me', 'telegra.ph', 'tdesktop.com'].every((d) => (r.domain_suffix as string[]).includes(d)) &&
+        r.outbound === '📲 电报消息'
+    )
+  );
+
   assert.equal(cfg.dns.strategy, undefined, 'global ipv4_only must NOT be set so IPv6 Cloudflare Tunnel AAAA works');
   const dnsRules = cfg.dns.rules as Array<Record<string, unknown>>;
   assert.ok(dnsRules.some((r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('argotunnel.com') && r.server === 'dns_proxy'));
   assert.ok(dnsRules.some((r) => Array.isArray(r.query_type) && r.query_type.includes('AAAA') && r.action === 'predefined' && r.rcode === 'NOERROR'));
+
+  // Verify C1 DNS decision chain ordering
+  const customProxyFakeipIdx = dnsRules.findIndex(
+    (r) =>
+      Array.isArray(r.domain) &&
+      r.domain.includes('assets.plex.tv') &&
+      Array.isArray(r.domain_suffix) &&
+      r.domain_suffix.includes('claude.ai') &&
+      r.server === 'dns_fakeip'
+  );
+  const directSuffixIdx = dnsRules.findIndex(
+    (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('plex.tv') && r.server === 'dns_direct'
+  );
+  const cnPrivateIdx = dnsRules.findIndex(
+    (r) => Array.isArray(r.rule_set) && r.rule_set.includes('cn') && r.rule_set.includes('private') && r.server === 'dns_direct'
+  );
+  const knownProxyRulesetIdx = dnsRules.findIndex(
+    (r) =>
+      Array.isArray(r.rule_set) &&
+      ['ai', 'youtube', 'netflix', 'media', 'games', 'proxy'].every((t) => (r.rule_set as string[]).includes(t)) &&
+      Array.isArray(r.query_type) &&
+      r.query_type.includes('A') &&
+      r.server === 'dns_fakeip'
+  );
+  const evaluateIdx = dnsRules.findIndex(
+    (r) =>
+      r.action === 'evaluate' &&
+      r.server === 'dns_direct' &&
+      r.timeout === '1500ms' &&
+      Array.isArray(r.query_type) &&
+      r.query_type.includes('A')
+  );
+  const respondCnipIdx = dnsRules.findIndex(
+    (r) =>
+      r.action === 'respond' &&
+      r.match_response === true &&
+      Array.isArray(r.rule_set) &&
+      r.rule_set.includes('cnip') &&
+      Array.isArray(r.query_type) &&
+      r.query_type.includes('A')
+  );
+  const fallbackFakeipIdx = dnsRules.findIndex(
+    (r, idx) =>
+      idx > respondCnipIdx &&
+      r.action === 'route' &&
+      r.server === 'dns_fakeip' &&
+      r.rewrite_ttl === 1 &&
+      Array.isArray(r.query_type) &&
+      r.query_type.includes('A') &&
+      !r.rule_set &&
+      !r.clash_mode &&
+      !r.domain &&
+      !r.domain_suffix
+  );
+  const fallbackAaaaIdx = dnsRules.findIndex(
+    (r, idx) =>
+      idx > fallbackFakeipIdx &&
+      r.action === 'predefined' &&
+      r.rcode === 'NOERROR' &&
+      Array.isArray(r.query_type) &&
+      r.query_type.includes('AAAA') &&
+      !r.clash_mode
+  );
+
+  assert.ok(customProxyFakeipIdx >= 0, 'custom proxy DNS rule (assets.plex.tv / claude.ai -> dns_fakeip) must exist');
+  assert.ok(directSuffixIdx > customProxyFakeipIdx, 'custom proxy DNS rule must precede broad direct suffixes (*.plex.tv)');
+  assert.ok(cnPrivateIdx > directSuffixIdx, 'cn/private rule_set must follow direct allowlist');
+  assert.ok(knownProxyRulesetIdx > cnPrivateIdx, 'known proxy rule_sets must follow cn/private');
+  assert.ok(evaluateIdx === knownProxyRulesetIdx + 1, 'evaluate dns_direct must follow known proxy rule_sets');
+  assert.ok(respondCnipIdx === evaluateIdx + 1, 'match_response cnip respond must immediately follow evaluate');
+  assert.ok(fallbackFakeipIdx === respondCnipIdx + 1, 'fallback FakeIP A rule must immediately follow cnip respond');
+  assert.ok(fallbackAaaaIdx === fallbackFakeipIdx + 1, 'fallback AAAA NOERROR must follow fallback FakeIP A rule');
 
   const hostBin = path.resolve(import.meta.dirname, '../../core/dist/sing-box-linux-amd64');
   if (fs.existsSync(hostBin)) {

@@ -384,6 +384,34 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
     bypassRouteRules.push({ ip_cidr: allDirectBypassCidrs, outbound: 'DIRECT' });
   }
 
+  // Custom proxy domain DNS rules (placed ahead of broad direct suffixes, e.g. assets.plex.tv vs *.plex.tv;
+  // still never override anti-double-tunnel proxy servers or explicit directBypassEntries)
+  const directBypassDomainSet = new Set(allDirectBypassDomains);
+  const directBypassSuffixSet = new Set(allDirectBypassSuffixes);
+  const proxyDnsDomains = compiledRules.proxyDnsDomains.filter(
+    (d) =>
+      !directBypassDomainSet.has(d) &&
+      !allDirectBypassSuffixes.some((s) => d === s || d.endsWith(`.${s}`))
+  );
+  const proxyDnsSuffixes = compiledRules.proxyDnsSuffixes.filter(
+    (s) =>
+      !directBypassSuffixSet.has(s) &&
+      !allDirectBypassSuffixes.some((b) => s === b || s.endsWith(`.${b}`))
+  );
+  const proxyDnsRegexes = compiledRules.proxyDnsRegexes;
+  const customProxyDnsMatcher: Record<string, unknown> = {
+    ...(proxyDnsDomains.length > 0 ? { domain: proxyDnsDomains } : {}),
+    ...(proxyDnsSuffixes.length > 0 ? { domain_suffix: proxyDnsSuffixes } : {}),
+    ...(proxyDnsRegexes.length > 0 ? { domain_regex: proxyDnsRegexes } : {}),
+  };
+  const customProxyDnsRules: Record<string, unknown>[] =
+    Object.keys(customProxyDnsMatcher).length > 0
+      ? [
+          { ...customProxyDnsMatcher, query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+          { ...customProxyDnsMatcher, query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
+        ]
+      : [];
+
   // Merge DNS FakeIP bypass lists: base + proxy nodes + VPN/direct bypasses + DIRECT custom rules
   const dnsDirectDomains = uniqueStrings([
     BASE_FAKEIP_BYPASS_DOMAINS,
@@ -404,15 +432,30 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
   ]);
 
   const routeRules: Record<string, unknown>[] = [
-    // FakeIP (198.18.0.0/15) already provides exact domain via reverse_mapping —
-    // only sniff non-FakeIP connections (saves TLS peek/parse on ~95% of LAN traffic)
+    // FakeIP connections already have Destination rewritten to FQDN (ip_version == 0) before route.rules,
+    // so requiring ip_version 4|6 restricts sniff to real-IP connections on common web/QUIC ports
+    // (avoids stalling non-standard server-first ports & skips redundant sniff on FakeIP/domain traffic).
     {
-      ip_cidr: ['198.18.0.0/15'],
-      domain_suffix: ['push.apple.com'],
-      domain: ['Mijia Cloud'],
-      invert: true,
+      type: 'logical',
+      mode: 'and',
+      rules: [
+        {
+          type: 'logical',
+          mode: 'or',
+          rules: [
+            { ip_version: 4 },
+            { ip_version: 6 },
+          ],
+        },
+        { port: [80, 443, 8080, 8443] },
+        {
+          domain_suffix: ['push.apple.com'],
+          domain: ['Mijia Cloud'],
+          invert: true,
+        },
+      ],
       action: 'sniff',
-      timeout: '300ms',
+      timeout: '150ms',
     },
     { inbound: ['dns-in'], action: 'hijack-dns' },
     { clash_mode: 'Direct', outbound: 'DIRECT' },
@@ -432,6 +475,7 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
     { rule_set: ['ai'], outbound: '🤖 AI 平台' },
     { rule_set: ['youtube'], outbound: '📹 油管视频' },
     { rule_set: ['netflix', 'netflixip'], outbound: '🎥 奈飞视频' },
+    { domain_suffix: ['telegram.org', 't.me', 'telegra.ph', 'tdesktop.com'], outbound: '📲 电报消息' },
     { rule_set: ['telegramip'], outbound: '📲 电报消息' },
     { rule_set: ['media', 'mediaip'], outbound: '🌍 国外媒体' },
     { rule_set: ['google-cn'], outbound: '🇬 谷歌服务' },
@@ -523,14 +567,27 @@ export function buildSingboxConfig(opts: BuildConfigOptions): Record<string, unk
         // Cloudflare Tunnel (IPv6 NAS cloudflared): MUST resolve real SRV + real IPv6 AAAA via DoH (AliDNS drops AAAA!)
         { domain_suffix: ['argotunnel.com', 'cftunnel.com', 'cfargotunnel.com'], action: 'route', server: 'dns_proxy' },
         { domain_suffix: ['services.googleapis.cn'], query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+        // Custom proxy domains take precedence over broad direct suffixes (e.g. assets.plex.tv vs *.plex.tv)
+        ...customProxyDnsRules,
         { domain: dnsDirectDomains, action: 'route', server: 'dns_direct' },
         { domain_suffix: dnsDirectSuffixes, action: 'route', server: 'dns_direct' },
         ...(dnsDirectRegexes.length > 0 ? [{ domain_regex: dnsDirectRegexes, action: 'route', server: 'dns_direct' }] : []),
         { clash_mode: 'Global', query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
         { clash_mode: 'Global', query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
         { rule_set: ['cn', 'private'], action: 'route', server: 'dns_direct' },
-        // Proxied domains: IPv4 FakeIP + clean empty AAAA (prevents IPv6 leak/blackhole while preserving native IPv6 for direct & Cloudflare Tunnel!)
+        // Known proxy rule-sets: immediate FakeIP (0ms, zero DNS leak, outbound receives FQDN)
+        {
+          rule_set: ['ai', 'youtube', 'netflix', 'media', 'games', 'proxy'],
+          query_type: ['A'],
+          action: 'route',
+          server: 'dns_fakeip',
+          rewrite_ttl: 1,
+        },
+        // Long-tail domains: evaluate on dns_direct; return real IP if it resolves to CN IP, else fall back to FakeIP
+        { query_type: ['A'], action: 'evaluate', server: 'dns_direct', timeout: '1500ms' },
+        { query_type: ['A'], match_response: true, rule_set: ['cnip'], action: 'respond' },
         { query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
+        // Clean empty AAAA for non-direct domains (prevents IPv6 leak/blackhole while preserving native IPv6 for direct & Cloudflare Tunnel!)
         { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
       ],
       final: 'dns_proxy',

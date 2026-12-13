@@ -5,6 +5,9 @@ export interface CompiledRuleResult {
   directDnsDomains: string[];
   directDnsSuffixes: string[];
   directDnsRegexes: string[];
+  proxyDnsDomains: string[];
+  proxyDnsSuffixes: string[];
+  proxyDnsRegexes: string[];
   directIps: string[];
 }
 
@@ -64,9 +67,16 @@ function normalizeTargetOutbound(target: string): string {
   return t;
 }
 
+function isCoveredBySuffix(value: string, suffixes: Set<string>): boolean {
+  for (const s of suffixes) {
+    if (value === s || value.endsWith(`.${s}`)) return true;
+  }
+  return false;
+}
+
 /**
  * Parse Clash / ShellCrash / wildcard rule lines into ordered sing-box route rules
- * AND automatically extract DIRECT domain/IP rules for FakeIP DNS bypass!
+ * AND automatically extract DIRECT / proxy domain rules for FakeIP DNS routing!
  *
  * Supported formats (one per line, leading `- ` optional):
  *   DOMAIN,assets.plex.tv,🚀 节点选择
@@ -83,8 +93,35 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
   const directDnsDomains = new Set<string>();
   const directDnsSuffixes = new Set<string>();
   const directDnsRegexes = new Set<string>();
+  const proxyDnsDomains = new Set<string>();
+  const proxyDnsSuffixes = new Set<string>();
+  const proxyDnsRegexes = new Set<string>();
   const directIps = new Set<string>();
   const seen = new Set<string>();
+  // First-match-wins polarity tracking per (kind, value) so earlier overrides are not shadowed in DNS rules
+  const claimedDnsKeys = new Set<string>();
+
+  const recordDnsRule = (
+    kind: 'domain' | 'domain_suffix' | 'domain_regex',
+    val: string,
+    isDirect: boolean
+  ) => {
+    const key = `${kind}|${val}`;
+    if (claimedDnsKeys.has(key)) return;
+    if (isDirect) {
+      if (kind !== 'domain_regex' && isCoveredBySuffix(val, proxyDnsSuffixes)) return;
+      claimedDnsKeys.add(key);
+      if (kind === 'domain') directDnsDomains.add(val);
+      else if (kind === 'domain_suffix') directDnsSuffixes.add(val);
+      else directDnsRegexes.add(val);
+    } else {
+      if (kind !== 'domain_regex' && isCoveredBySuffix(val, directDnsSuffixes)) return;
+      claimedDnsKeys.add(key);
+      if (kind === 'domain') proxyDnsDomains.add(val);
+      else if (kind === 'domain_suffix') proxyDnsSuffixes.add(val);
+      else proxyDnsRegexes.add(val);
+    }
+  };
 
   for (const rawLine of lines) {
     const line = rawLine.replace(/#.*$/, '').trim().replace(/^-\s*/, '').trim();
@@ -108,11 +145,7 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
       const classified = classifyDomainPattern(value);
       if (!classified) continue;
       routeRules.push({ [classified.kind]: [classified.value], outbound });
-      if (isDirect) {
-        if (classified.kind === 'domain') directDnsDomains.add(classified.value);
-        else if (classified.kind === 'domain_suffix') directDnsSuffixes.add(classified.value);
-        else directDnsRegexes.add(classified.value);
-      }
+      recordDnsRule(classified.kind, classified.value, isDirect);
       continue;
     }
 
@@ -120,7 +153,7 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
       const clean = value.toLowerCase().replace(/^(\*\.|\+\.|\.)/, '').replace(/\.$/, '');
       if (!clean) continue;
       routeRules.push({ domain_suffix: [clean], outbound });
-      if (isDirect) directDnsSuffixes.add(clean);
+      recordDnsRule('domain_suffix', clean, isDirect);
       continue;
     }
 
@@ -133,7 +166,7 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
 
     if (type === 'DOMAIN-REGEX') {
       routeRules.push({ domain_regex: [value], outbound });
-      if (isDirect) directDnsRegexes.add(value);
+      recordDnsRule('domain_regex', value, isDirect);
       continue;
     }
 
@@ -151,6 +184,9 @@ export function compileRuleLines(lines: string[]): CompiledRuleResult {
     directDnsDomains: [...directDnsDomains],
     directDnsSuffixes: [...directDnsSuffixes],
     directDnsRegexes: [...directDnsRegexes],
+    proxyDnsDomains: [...proxyDnsDomains],
+    proxyDnsSuffixes: [...proxyDnsSuffixes],
+    proxyDnsRegexes: [...proxyDnsRegexes],
     directIps: [...directIps],
   };
 }

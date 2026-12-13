@@ -437,12 +437,12 @@ tui_stats_menu() {
 tui_fw_tune_menu() {
     load_env
     echo ""
-    echo "  当前常用端口过滤: ${COMMON_PORTS:-（全端口）}"
+    echo "  直连 IP 拦截端口（FakeIP 全端口拦截）: ${COMMON_PORTS:-（全端口）}"
     echo "  当前 CN IP 绕过 : ${CN_IP_BYPASS:-1}   |  CPU 策略: ${CPU_GOVERNOR:-performance}"
     echo ""
     echo "  1) 重新应用防火墙规则          2) 重新应用内核与 CPU 调优"
     echo "  3) 切换 CPU 策略 (performance / ondemand)"
-    echo "  4) 修改常用端口列表（输入 all 为全端口）"
+    echo "  4) 修改直连 IP 拦截端口列表（输入 all 为全端口）"
     echo "  5) 一键代理速度与延迟自检"
     printf "  请选择 [0 返回]: "
     read -r ch
