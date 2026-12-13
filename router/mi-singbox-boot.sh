@@ -42,7 +42,8 @@ flash_save() {
     rm -rf /data/etc_bak /data/usr/log /data/usr/sec_cfg
     /etc/init.d/stat_points stop >/dev/null 2>&1
     /etc/init.d/stat_points disable >/dev/null 2>&1
-    sed -i '\#/logrotate#{ /^[[:space:]]*#/!s/^/#mi-flash-save / }; \#/sec_cfg_bak#{ /^[[:space:]]*#/!s/^/#mi-flash-save / }' /etc/crontabs/root 2>/dev/null
+    # BusyBox 1.25 sed 不支持 \#..# 备用分隔符地址，用普通 /re/ + b 跳过已注释行（幂等）
+    sed -i -e '/^[[:space:]]*#/b' -e '/logrotate/s/^/#mi-flash-save /' -e '/sec_cfg_bak/s/^/#mi-flash-save /' /etc/crontabs/root 2>/dev/null
 }
 
 # 4. 确保 procd 服务脚本与 mibox TUI 快捷命令存在（兼容旧习惯：crash 同样呼出 mibox）
@@ -80,6 +81,11 @@ boot_main() {
         "$BASE_DIR/scripts/fw.sh" start >/dev/null 2>&1
     else
         "$INIT_DST" start >/dev/null 2>&1
+        # 冷启动补偿：小米固件稍后会把 CPU 调度复位为 ondemand，petbroker 的 DNAT 也晚于我们建立；
+        # 2 分钟后幂等重跑 tune.sh + fw.sh（重新探测 DNAT 设备加入 mi_bypass_ip），不重启 sing-box
+        sleep 120
+        "$BASE_DIR/scripts/tune.sh" >/dev/null 2>&1
+        pidof sing-box >/dev/null 2>&1 && "$BASE_DIR/scripts/fw.sh" start >/dev/null 2>&1
     fi
 }
 
