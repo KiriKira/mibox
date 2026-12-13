@@ -1,7 +1,8 @@
 #!/bin/sh
 # /data/other/mi-singbox/scripts/update.sh
-# 将路由器本地 sources.conf (多订阅+自建节点URI) + custom_rules.conf (通配符/域名/IP规则)
+# 将路由器本地 sources.conf (多订阅+自建节点URI) + custom_rules.conf (通配符/域名/IP/RULE-SET规则)
 # + vpn_bypass.conf (防双重代理/VPN放行) 动态 POST 给 Cloudflare Worker 转换，
+# 按需预下载缺失的本地 .srs 规则集（校验 SRS 魔数后原子替换），
 # 经 sing-box check 校验后原子更新并 SIGHUP 热重载；失败零影响。
 
 set -e
@@ -11,14 +12,148 @@ BIN="$BASE_DIR/bin/sing-box"
 CONF="$BASE_DIR/etc/config.json"
 CONF_PREV="$BASE_DIR/etc/config.json.prev"
 TMP_CONF="/tmp/mi-singbox-new.json"
+TMP_HEADERS="/tmp/mi-singbox-headers.txt"
 TMP_PAYLOAD="/tmp/mi-singbox-payload.json"
 ENV_FILE="$BASE_DIR/etc/env.conf"
 SOURCES_FILE="$BASE_DIR/etc/sources.conf"
 RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
 VPN_FILE="$BASE_DIR/etc/vpn_bypass.conf"
 FW_SCRIPT="$BASE_DIR/scripts/fw.sh"
+RULESETS_JSON="$BASE_DIR/data/rulesets.json"
+
+DEFAULT_RULESET_TAGS="private cn cnip ai youtube netflix netflixip telegramip media mediaip google-cn apple-cn microsoft-cn games-cn games proxy"
 
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+
+worker_origin() {
+    [ -n "$WORKER_URL" ] || return 1
+    echo "$WORKER_URL" | sed -E 's|^(https?://[^/]+).*|\1|'
+}
+
+verify_srs_file() {
+    f="$1"
+    [ -s "$f" ] || return 1
+    magic="$(dd if="$f" bs=1 count=3 2>/dev/null || true)"
+    [ "$magic" = "SRS" ]
+}
+
+curl_fetch() {
+    url="$1"
+    out="$2"
+    use_auth="$3"
+    if [ "$use_auth" = "1" ] && [ -n "$WORKER_TOKEN" ]; then
+        curl -fsSL --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $WORKER_TOKEN" \
+            -o "$out" "$url" 2>/dev/null
+    else
+        curl -fsSL --connect-timeout 10 --max-time 30 \
+            -o "$out" "$url" 2>/dev/null
+    fi
+}
+
+# download_srs_tag <tag> [force: 0|1]
+# Non-fatal: verifies non-empty + SRS magic before atomic mv; keeps existing file on failure.
+download_srs_tag() {
+    tag="$1"
+    force="${2:-0}"
+    case "$tag" in
+        ""|*[!A-Za-z0-9._-]*)
+            echo "WARN: skipping invalid ruleset tag: $tag" >&2
+            return 1
+            ;;
+    esac
+    file="${tag}.srs"
+    dest="$BASE_DIR/ruleset/${file}"
+    mkdir -p "$BASE_DIR/ruleset"
+
+    if [ "$force" != "1" ] && verify_srs_file "$dest"; then
+        return 0
+    fi
+
+    tmp="/tmp/mi-rs-${file}.tmp"
+    rm -f "$tmp"
+
+    BASE_URL="${RULESET_BASE_URL:-https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset}"
+    FALLBACK_URL="${RULESET_FALLBACK_URL:-https://raw.githubusercontent.com/DustinWin/ruleset_geodata/sing-box-ruleset}"
+
+    downloaded=0
+    if origin="$(worker_origin 2>/dev/null)" && [ -n "$origin" ]; then
+        if curl_fetch "${origin}/ruleset/${tag}.srs" "$tmp" 1 && verify_srs_file "$tmp"; then
+            downloaded=1
+        else
+            rm -f "$tmp"
+        fi
+    fi
+
+    if [ "$downloaded" -eq 0 ]; then
+        if curl_fetch "${BASE_URL}/${file}" "$tmp" 0 && verify_srs_file "$tmp"; then
+            downloaded=1
+        else
+            rm -f "$tmp"
+        fi
+    fi
+
+    if [ "$downloaded" -eq 0 ] && [ "$FALLBACK_URL" != "$BASE_URL" ]; then
+        if curl_fetch "${FALLBACK_URL}/${file}" "$tmp" 0 && verify_srs_file "$tmp"; then
+            downloaded=1
+        else
+            rm -f "$tmp"
+        fi
+    fi
+
+    if [ "$downloaded" -eq 1 ]; then
+        mv -f "$tmp" "$dest"
+        echo "ruleset ready: ${file} ($(wc -c < "$dest") bytes)"
+        return 0
+    fi
+
+    rm -f "$tmp"
+    echo "WARN: failed to download valid SRS for ${tag} (${file}); keeping existing file if present" >&2
+    return 1
+}
+
+refresh_rulesets_catalog() {
+    origin="$(worker_origin 2>/dev/null)" || return 0
+    [ -n "$origin" ] || return 0
+    mkdir -p "$BASE_DIR/data"
+    tmp="/tmp/mi-rulesets.json.tmp"
+    rm -f "$tmp"
+    if curl_fetch "${origin}/sets" "$tmp" 1 && [ -s "$tmp" ] && grep -q '"sets"' "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$RULESETS_JSON"
+    else
+        rm -f "$tmp"
+        echo "WARN: failed to refresh rulesets catalog ($RULESETS_JSON); keeping existing file if present" >&2
+    fi
+}
+
+extract_tags_from_config() {
+    cfg="$1"
+    [ -s "$cfg" ] || return 0
+    grep -oE '"path"[[:space:]]*:[[:space:]]*"\./ruleset/[A-Za-z0-9._-]+\.srs"' "$cfg" 2>/dev/null \
+        | sed -E 's|.*\./ruleset/([A-Za-z0-9._-]+)\.srs"|\1|' \
+        | awk '!seen[$0]++'
+}
+
+extract_required_tags() {
+    hdr="$1"
+    cfg="$2"
+    tags=""
+    if [ -s "$hdr" ]; then
+        tags="$(awk '
+            BEGIN { IGNORECASE = 1 }
+            /^x-required-rulesets:/ {
+                sub(/^[^:]*:[[:space:]]*/, "")
+                gsub(/\r/, "")
+                gsub(/,/, "\n")
+                print
+            }
+        ' "$hdr" | sed '/^[[:space:]]*$/d' | awk '!seen[$0]++')"
+    fi
+    if [ -z "$tags" ]; then
+        tags="$(extract_tags_from_config "$cfg")"
+    fi
+    printf '%s\n' "$tags"
+}
 
 json_array_from_file() {
     file="$1"
@@ -92,22 +227,24 @@ EOF
 update_rules() {
     BASE_URL="${RULESET_BASE_URL:-https://testingcf.jsdelivr.net/gh/DustinWin/ruleset_geodata@sing-box-ruleset}"
     mkdir -p "$BASE_DIR/ruleset" "$BASE_DIR/data"
+    refresh_rulesets_catalog || true
+
+    all_tags="$(printf '%s\n' $DEFAULT_RULESET_TAGS; extract_tags_from_config "$CONF")"
+    all_tags="$(printf '%s\n' "$all_tags" | sed '/^[[:space:]]*$/d' | awk '!seen[$0]++')"
+
     ok=0; fail=0
-    for f in private.srs cn.srs cnip.srs ai.srs youtube.srs netflix.srs netflixip.srs telegramip.srs media.srs mediaip.srs google-cn.srs apple-cn.srs microsoft-cn.srs games-cn.srs games.srs proxy.srs; do
-        tmp="/tmp/mi-rs-${f}"
-        if curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp" "${BASE_URL}/${f}" && [ -s "$tmp" ]; then
-            mv -f "$tmp" "$BASE_DIR/ruleset/${f}"
+    for tag in $all_tags; do
+        if download_srs_tag "$tag" 1; then
             ok=$((ok + 1))
         else
-            rm -f "$tmp"
             fail=$((fail + 1))
         fi
     done
+
     tmp_cn="/tmp/mi-cn-ip.txt"
     CN_URL="${BASE_URL}/cnip.txt"
-    if [ -n "$WORKER_URL" ]; then
-        WORKER_ORIGIN="$(echo "$WORKER_URL" | sed -E 's|^(https?://[^/]+).*|\1|')"
-        CN_URL="${WORKER_ORIGIN}/cn_ip"
+    if origin="$(worker_origin 2>/dev/null)" && [ -n "$origin" ]; then
+        CN_URL="${origin}/cn_ip"
     fi
     if [ -n "$WORKER_TOKEN" ] && [ -n "$WORKER_URL" ]; then
         curl -fsSL --connect-timeout 10 --max-time 30 -H "Authorization: Bearer $WORKER_TOKEN" -o "$tmp_cn" "$CN_URL" 2>/dev/null || true
@@ -152,9 +289,10 @@ echo "Building conversion payload from sources.conf + custom_rules.conf + vpn_by
 build_payload
 
 echo "Requesting converted config from Worker ($CONVERT_URL)..."
-rm -f "$TMP_CONF"
+rm -f "$TMP_CONF" "$TMP_HEADERS"
 if [ -n "$WORKER_TOKEN" ]; then
     curl -fsSL --connect-timeout 10 --max-time 45 \
+        -D "$TMP_HEADERS" \
         -X POST \
         -H "Authorization: Bearer $WORKER_TOKEN" \
         -H "Content-Type: application/json" \
@@ -162,6 +300,7 @@ if [ -n "$WORKER_TOKEN" ]; then
         -o "$TMP_CONF" "$CONVERT_URL"
 else
     curl -fsSL --connect-timeout 10 --max-time 45 \
+        -D "$TMP_HEADERS" \
         -X POST \
         -H "Content-Type: application/json" \
         --data-binary "@$TMP_PAYLOAD" \
@@ -171,9 +310,26 @@ rm -f "$TMP_PAYLOAD"
 
 if [ ! -s "$TMP_CONF" ]; then
     echo "ERROR: downloaded config is empty" >&2
-    rm -f "$TMP_CONF"
+    rm -f "$TMP_CONF" "$TMP_HEADERS"
     exit 1
 fi
+
+if [ -s "$TMP_HEADERS" ]; then
+    rule_warns="$(awk 'BEGIN{IGNORECASE=1} /^x-rule-warnings:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/\r/, ""); print }' "$TMP_HEADERS")"
+    if [ -n "$rule_warns" ]; then
+        echo "WARN: Worker rule warnings: $rule_warns" >&2
+    fi
+fi
+
+# 预下载缺失或损坏的本地 .srs 规则集（已有非空合法文件默认跳过，失败告警但不阻断）
+req_tags="$(extract_required_tags "$TMP_HEADERS" "$TMP_CONF")"
+rm -f "$TMP_HEADERS"
+for tag in $req_tags; do
+    download_srs_tag "$tag" 0 || true
+done
+
+# 刷新本地规则集目录缓存供 WebUI 使用（失败降级，不阻断）
+refresh_rulesets_catalog || true
 
 echo "Validating config with sing-box check..."
 if ! "$BIN" check -D "$BASE_DIR" -c "$TMP_CONF" 2>&1; then

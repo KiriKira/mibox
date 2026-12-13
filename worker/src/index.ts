@@ -1,4 +1,4 @@
-import { buildSingboxConfig } from './builder.ts';
+import { buildSingboxConfigWithMeta } from './builder.ts';
 import {
   parseNodeUriEntry,
   parseSubscription,
@@ -6,6 +6,15 @@ import {
   type MuxPolicy,
   type SingboxOutbound,
 } from './parser.ts';
+import {
+  BUILTIN_RULESETS,
+  RULESET_CATALOG,
+  RULESET_SOURCES,
+  getRulesetByFile,
+  getRulesetByTag,
+  resolveRulesetUrls,
+  type RulesetEntry,
+} from './rulesets.ts';
 
 export interface Env {
   ACCESS_TOKEN: string;
@@ -126,16 +135,141 @@ function parseCustomNodeList(
   return result;
 }
 
+function toAsciiHeaderJson(items: string[]): string {
+  return JSON.stringify(items).replace(/[^\x20-\x7E]/g, (ch) =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+}
+
+function hasSrsMagic(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 4) return false;
+  const b = new Uint8Array(buf, 0, 3);
+  return b[0] === 0x53 && b[1] === 0x52 && b[2] === 0x53; // "SRS"
+}
+
+async function fetchSrsWithFallback(
+  entry: RulesetEntry,
+  baseUrlOverride?: string
+): Promise<{ body: ArrayBuffer; via: 'primary' | 'fallback' } | { error: string }> {
+  const { primaryUrl, fallbackUrl } = resolveRulesetUrls(entry, baseUrlOverride);
+  const candidates: Array<{ url: string; via: 'primary' | 'fallback' }> = [{ url: primaryUrl, via: 'primary' }];
+  if (fallbackUrl && fallbackUrl !== primaryUrl) {
+    candidates.push({ url: fallbackUrl, via: 'fallback' });
+  }
+
+  const errs: string[] = [];
+  for (const c of candidates) {
+    try {
+      const res = await fetch(c.url, { cf: { cacheTtl: 3600 } });
+      if (!res.ok) {
+        errs.push(`${c.via}: HTTP ${res.status}`);
+        continue;
+      }
+      const buf = await res.arrayBuffer();
+      if (!hasSrsMagic(buf)) {
+        errs.push(`${c.via}: invalid SRS magic (${buf.byteLength} bytes)`);
+        continue;
+      }
+      return { body: buf, via: c.via };
+    } catch (e) {
+      errs.push(`${c.via}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { error: errs.join('; ') };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
-      return Response.json({ ok: true, service: 'mi-singbox-sub', supports: ['GET /', 'POST /convert', 'GET /cn_ip'] });
+      return Response.json({
+        ok: true,
+        service: 'mi-singbox-sub',
+        supports: ['GET /', 'POST /convert', 'GET /cn_ip', 'GET /sets', 'GET /ruleset/:tag.srs'],
+      });
     }
 
     if (!checkAuth(request, env)) {
       return Response.json({ error: 'unauthorized' }, { status: 401 });
+    }
+
+    if (url.pathname === '/sets') {
+      const tagsParam = url.searchParams.get('tags');
+      const scope = url.searchParams.get('scope');
+      let downloadEntries: RulesetEntry[];
+      if (tagsParam) {
+        const seen = new Set<string>();
+        downloadEntries = [];
+        for (const raw of tagsParam.split(',')) {
+          const entry = getRulesetByTag(raw);
+          if (entry && !seen.has(entry.tag)) {
+            seen.add(entry.tag);
+            downloadEntries.push(entry);
+          }
+        }
+      } else if (scope === 'all') {
+        downloadEntries = [...RULESET_CATALOG];
+      } else {
+        downloadEntries = [...BUILTIN_RULESETS];
+      }
+
+      return Response.json(
+        {
+          sources: RULESET_SOURCES,
+          sets: RULESET_CATALOG.map((rs) => ({
+            tag: rs.tag,
+            aliases: rs.aliases || [],
+            source: rs.source,
+            path: rs.path,
+            localFile: rs.localFile,
+            kind: rs.kind,
+            category: rs.category,
+            label: rs.label,
+            builtin: Boolean(rs.builtin),
+          })),
+          downloads: downloadEntries.map((rs) => {
+            const urls = resolveRulesetUrls(rs, env.RULESET_BASE_URL);
+            return {
+              tag: rs.tag,
+              localFile: rs.localFile,
+              source: rs.source,
+              path: rs.path,
+              kind: rs.kind,
+              builtin: Boolean(rs.builtin),
+              proxyPath: `/ruleset/${rs.tag}.srs`,
+              primaryUrl: urls.primaryUrl,
+              fallbackUrl: urls.fallbackUrl || null,
+            };
+          }),
+        },
+        {
+          headers: {
+            'Cache-Control': 'public, max-age=300',
+          },
+        }
+      );
+    }
+
+    const rulesetMatch = /^\/ruleset\/([A-Za-z0-9._-]+)\.srs$/i.exec(url.pathname);
+    if (rulesetMatch) {
+      const rawName = rulesetMatch[1];
+      const entry = getRulesetByTag(rawName) || getRulesetByFile(`${rawName}.srs`);
+      if (!entry) {
+        return Response.json({ error: `unknown ruleset: ${rawName}` }, { status: 404 });
+      }
+      const fetched = await fetchSrsWithFallback(entry, env.RULESET_BASE_URL);
+      if ('error' in fetched) {
+        return Response.json({ error: `upstream ruleset fetch failed: ${fetched.error}` }, { status: 502 });
+      }
+      return new Response(fetched.body, {
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Cache-Control': 'public, max-age=3600',
+          'X-Ruleset-Tag': entry.tag,
+          'X-Ruleset-Source': fetched.via,
+        },
+      });
     }
 
     if (url.pathname === '/cn_ip') {
@@ -231,8 +365,6 @@ export default {
         ? { ...defaultMux, enabled: false }
         : defaultMux;
 
-      const rulesParam = url.searchParams.get('rules');
-      const rulesetMode = reqBody.ruleset_mode || (rulesParam === 'remote' ? 'remote' : 'local');
       const extraRules = safeJsonParse<Record<string, unknown>[]>(env.EXTRA_RULES_JSON, []);
       const customRuleLines = [
         ...(reqBody.custom_rules || []),
@@ -243,12 +375,12 @@ export default {
         ...url.searchParams.getAll('bypass'),
       ];
 
-      const config = buildSingboxConfig({
+      const { config, warnings, requiredRulesets } = buildSingboxConfigWithMeta({
         airportNodes,
         customNodes,
         clashSecret: reqBody.clash_secret ?? env.CLASH_SECRET ?? '',
         rulesetBaseUrl: env.RULESET_BASE_URL,
-        rulesetMode,
+        rulesetMode: 'local',
         clientSubnet: env.CLIENT_SUBNET,
         muxPolicy: effectiveMux,
         customRuleLines,
@@ -264,6 +396,8 @@ export default {
           'Cache-Control': 'no-store',
           'X-Nodes-Airport': String(airportNodes.length),
           'X-Nodes-Custom': String(customNodes.length),
+          'X-Required-Rulesets': requiredRulesets.map((r) => r.tag).join(','),
+          ...(warnings.length ? { 'X-Rule-Warnings': toAsciiHeaderJson(warnings) } : {}),
           ...(errors.length ? { 'X-Upstream-Warnings': errors.join('; ') } : {}),
         },
       });

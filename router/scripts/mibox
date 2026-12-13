@@ -287,8 +287,8 @@ tui_rules_menu() {
         echo "  === 自定义分流规则 ($RULES_FILE) ==="
         list_numbered_file "$RULES_FILE"
         echo ""
-        echo "  支持: WILDCARD (*.foo.com / gp-*.corp.com)、DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR"
-        echo "  常用目标: DIRECT / REJECT / 🚀 节点选择 / 🤖 AI 平台 / 🇭🇰 香港节点 / 🇯🇵 日本节点 / 🇺🇸 美国节点"
+        echo "  支持: RULE-SET / GEOSITE / GEOIP / WILDCARD (*.foo.com) / DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR"
+        echo "  常用目标: DIRECT / REJECT / 🚀 节点选择 / 🤖 AI 平台 / 🪟 微软服务 / 🇭🇰 香港节点 / 🇯🇵 日本节点 / 🇺🇸 美国节点"
         echo ""
         echo "  1) 添加自定义规则"
         echo "  2) 按序号删除规则"
@@ -297,18 +297,21 @@ tui_rules_menu() {
         read -r ch
         case "$ch" in
             1)
-                echo "  选择类型: 1)WILDCARD通配符  2)DOMAIN-SUFFIX  3)DOMAIN精确  4)DOMAIN-KEYWORD  5)IP-CIDR"
-                printf "  类型 [1-5]: "
+                echo "  选择类型: 1)RULE-SET规则集  2)WILDCARD通配符  3)DOMAIN-SUFFIX  4)DOMAIN精确  5)DOMAIN-KEYWORD  6)IP-CIDR  7)GEOSITE  8)GEOIP"
+                printf "  类型 [1-8]: "
                 read -r tnum
                 case "$tnum" in
-                    1) rtype="WILDCARD" ;;
-                    2) rtype="DOMAIN-SUFFIX" ;;
-                    3) rtype="DOMAIN" ;;
-                    4) rtype="DOMAIN-KEYWORD" ;;
-                    5) rtype="IP-CIDR" ;;
+                    1) rtype="RULE-SET" ;;
+                    2) rtype="WILDCARD" ;;
+                    3) rtype="DOMAIN-SUFFIX" ;;
+                    4) rtype="DOMAIN" ;;
+                    5) rtype="DOMAIN-KEYWORD" ;;
+                    6) rtype="IP-CIDR" ;;
+                    7) rtype="GEOSITE" ;;
+                    8) rtype="GEOIP" ;;
                     *) continue ;;
                 esac
-                printf "  匹配值 (如 *.plex.tv / example.com / 1.2.3.4/32): "
+                printf "  匹配值 (如 bilibili / *.plex.tv / example.com / 1.2.3.4/32): "
                 read -r rval
                 printf "  目标策略组 (回车默认 DIRECT): "
                 read -r rout
