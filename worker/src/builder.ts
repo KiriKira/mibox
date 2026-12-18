@@ -579,7 +579,10 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
         ...(dnsDirectRuleSets.length > 0 ? [{ rule_set: dnsDirectRuleSets, action: 'route', server: 'dns_direct' }] : []),
         { clash_mode: 'Global', query_type: ['A'], action: 'route', server: 'dns_fakeip', rewrite_ttl: 1 },
         { clash_mode: 'Global', query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
-        { rule_set: ['cn', 'private'], action: 'route', server: 'dns_direct' },
+        { rule_set: ['private'], action: 'route', server: 'dns_direct' },
+        // Block AAAA for CN domains (force IPv4 while preserving native IPv6 for argotunnel, private/LAN & homelab domains)
+        { rule_set: ['cn'], query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
+        { rule_set: ['cn'], action: 'route', server: 'dns_direct' },
         // Known proxy rule-sets: immediate FakeIP (0ms, zero DNS leak, outbound receives FQDN)
         {
           rule_set: ['ai', 'youtube', 'netflix', 'media', 'games', 'proxy'],

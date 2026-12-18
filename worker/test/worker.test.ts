@@ -267,11 +267,44 @@ test('POST /convert merges dynamic node URIs + wildcard rules + VPN bypass and p
       r.domain_suffix.includes('claude.ai') &&
       r.server === 'dns_fakeip'
   );
+  const argotunnelIdx = dnsRules.findIndex(
+    (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('argotunnel.com') && r.server === 'dns_proxy'
+  );
   const directSuffixIdx = dnsRules.findIndex(
     (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('plex.tv') && r.server === 'dns_direct'
   );
-  const cnPrivateIdx = dnsRules.findIndex(
-    (r) => Array.isArray(r.rule_set) && r.rule_set.includes('cn') && r.rule_set.includes('private') && r.server === 'dns_direct'
+  const homelabDirectIdx = dnsRules.findIndex(
+    (r) =>
+      Array.isArray(r.domain_suffix) &&
+      r.domain_suffix.includes('kiri.homes') &&
+      r.domain_suffix.includes('openkiri.zip') &&
+      r.server === 'dns_direct'
+  );
+  const privateIdx = dnsRules.findIndex(
+    (r) =>
+      Array.isArray(r.rule_set) &&
+      r.rule_set.includes('private') &&
+      !r.rule_set.includes('cn') &&
+      r.server === 'dns_direct' &&
+      !r.query_type
+  );
+  const cnAaaaBlockIdx = dnsRules.findIndex(
+    (r) =>
+      Array.isArray(r.rule_set) &&
+      r.rule_set.includes('cn') &&
+      !r.rule_set.includes('private') &&
+      Array.isArray(r.query_type) &&
+      r.query_type.includes('AAAA') &&
+      r.action === 'predefined' &&
+      r.rcode === 'NOERROR'
+  );
+  const cnDirectIdx = dnsRules.findIndex(
+    (r) =>
+      Array.isArray(r.rule_set) &&
+      r.rule_set.includes('cn') &&
+      !r.rule_set.includes('private') &&
+      r.server === 'dns_direct' &&
+      !r.query_type
   );
   const knownProxyRulesetIdx = dnsRules.findIndex(
     (r) =>
@@ -323,8 +356,12 @@ test('POST /convert merges dynamic node URIs + wildcard rules + VPN bypass and p
 
   assert.ok(customProxyFakeipIdx >= 0, 'custom proxy DNS rule (assets.plex.tv / claude.ai -> dns_fakeip) must exist');
   assert.ok(directSuffixIdx > customProxyFakeipIdx, 'custom proxy DNS rule must precede broad direct suffixes (*.plex.tv)');
-  assert.ok(cnPrivateIdx > directSuffixIdx, 'cn/private rule_set must follow direct allowlist');
-  assert.ok(knownProxyRulesetIdx > cnPrivateIdx, 'known proxy rule_sets must follow cn/private');
+  assert.ok(argotunnelIdx >= 0 && argotunnelIdx < cnAaaaBlockIdx, 'argotunnel.com must precede cn AAAA block');
+  assert.ok(homelabDirectIdx >= 0 && homelabDirectIdx < cnAaaaBlockIdx, 'homelab direct domains must precede cn AAAA block');
+  assert.ok(privateIdx > directSuffixIdx, 'private rule_set must follow direct allowlist');
+  assert.ok(cnAaaaBlockIdx === privateIdx + 1, 'cn AAAA NOERROR block must immediately follow private rule_set');
+  assert.ok(cnDirectIdx === cnAaaaBlockIdx + 1, 'cn dns_direct rule must immediately follow cn AAAA NOERROR block');
+  assert.ok(knownProxyRulesetIdx > cnDirectIdx, 'known proxy rule_sets must follow cn dns_direct');
   assert.ok(evaluateIdx === knownProxyRulesetIdx + 1, 'evaluate dns_direct must follow known proxy rule_sets');
   assert.ok(respondCnipIdx === evaluateIdx + 1, 'match_response cnip respond must immediately follow evaluate');
   assert.ok(fallbackFakeipIdx === respondCnipIdx + 1, 'fallback FakeIP A rule must immediately follow cnip respond');

@@ -149,6 +149,14 @@ fw_stop() {
         iptables -t nat -F "$c" 2>/dev/null || true
         iptables -t nat -X "$c" 2>/dev/null || true
     done
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E 'mi_sb_' | while IFS= read -r rule; do
+            # shellcheck disable=SC2086
+            ip6tables -t nat $(echo "$rule" | sed 's/^-A /-D /') 2>/dev/null || true
+        done
+        ip6tables -t nat -F mi_sb_dns6 2>/dev/null || true
+        ip6tables -t nat -X mi_sb_dns6 2>/dev/null || true
+    fi
 
     iptables -t mangle -S PREROUTING 2>/dev/null | grep -E 'mi_sb_' | while IFS= read -r rule; do
         # shellcheck disable=SC2086
@@ -178,6 +186,20 @@ fw_start() {
 
     iptables -t nat -I PREROUTING 1 -i "$LAN_IFACE" -p udp --dport 53 -j mi_sb_dns
     iptables -t nat -I PREROUTING 2 -i "$LAN_IFACE" -p tcp --dport 53 -j mi_sb_dns
+
+    # -------- 1b. IPv6 DNS 劫持 (br-lan IPv6 53 -> 1053，防止 RDNSS/DHCPv6/外部 v6 DNS 绕过) --------
+    DNS6_ACTIVE=0
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -t nat -L PREROUTING >/dev/null 2>&1; then
+        ip6tables -t nat -N mi_sb_dns6
+        ip6tables -t nat -A mi_sb_dns6 -m mark --mark "$ROUTING_MARK" -j RETURN
+        ip6tables -t nat -A mi_sb_dns6 -m set --match-set "$SET_BMAC" src -j RETURN
+        ip6tables -t nat -A mi_sb_dns6 -p udp -j REDIRECT --to-ports "$DNS_PORT"
+        ip6tables -t nat -A mi_sb_dns6 -p tcp -j REDIRECT --to-ports "$DNS_PORT"
+
+        ip6tables -t nat -I PREROUTING 1 -i "$LAN_IFACE" -p udp --dport 53 -j mi_sb_dns6
+        ip6tables -t nat -I PREROUTING 2 -i "$LAN_IFACE" -p tcp --dport 53 -j mi_sb_dns6
+        DNS6_ACTIVE=1
+    fi
 
     # -------- 2. TCP FakeIP 极速直通链（礼让 UU 等插件已打标流量 + 绕过白名单） --------
     iptables -t nat -N mi_sb_tcp_fake
@@ -236,12 +258,14 @@ fw_start() {
     iptables -t mangle -A PREROUTING -i "$LAN_IFACE" $PHYSDEV_MATCH -d "$FAKEIP_CIDR" -p udp -j mi_sb_udp_fake
     attach_port_jumps mangle udp mi_sb_udp "$PHYSDEV_MATCH"
 
-    log_msg "O(1) ipset+CONNMARK firewall active (TCP:$REDIR_PORT UDP:$TPROXY_PORT DNS:$DNS_PORT CN_BYPASS=$CN_IP_BYPASS)"
+    log_msg "O(1) ipset+CONNMARK firewall active (TCP:$REDIR_PORT UDP:$TPROXY_PORT DNS:$DNS_PORT DNS6:$DNS6_ACTIVE CN_BYPASS=$CN_IP_BYPASS)"
 }
 
 fw_status() {
     echo "=== NAT PREROUTING (mi_sb) ==="
     iptables -t nat -S PREROUTING | grep -E 'mi_sb_' || echo "(none)"
+    echo "=== IP6 NAT PREROUTING (mi_sb) ==="
+    ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E 'mi_sb_' || echo "(none)"
     echo "=== MANGLE PREROUTING (mi_sb) ==="
     iptables -t mangle -S PREROUTING | grep -E 'mi_sb_' || echo "(none)"
     echo "=== IPSETS (O(1) hash tables) ==="
