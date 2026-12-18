@@ -7,8 +7,11 @@
 
 set -e
 
-BASE_DIR="/data/other/mi-singbox"
-BIN="$BASE_DIR/bin/sing-box"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BASE_DIR="${BASE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+. "$SCRIPT_DIR/common.sh"
+
+BIN="$(resolve_singbox_bin 2>/dev/null || echo "$BASE_DIR/bin/sing-box")"
 CONF="$BASE_DIR/etc/config.json"
 CONF_PREV="$BASE_DIR/etc/config.json.prev"
 TMP_CONF="/tmp/mi-singbox-new.json"
@@ -18,12 +21,12 @@ ENV_FILE="$BASE_DIR/etc/env.conf"
 SOURCES_FILE="$BASE_DIR/etc/sources.conf"
 RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
 VPN_FILE="$BASE_DIR/etc/vpn_bypass.conf"
+MAC_FILE="$BASE_DIR/etc/bypass.mac"
+IP_FILE="$BASE_DIR/etc/bypass.ip"
 FW_SCRIPT="$BASE_DIR/scripts/fw.sh"
 RULESETS_JSON="$BASE_DIR/data/rulesets.json"
 
 DEFAULT_RULESET_TAGS="private cn cnip ai youtube netflix netflixip telegramip media mediaip google-cn apple-cn microsoft-cn games-cn games proxy"
-
-[ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
 worker_origin() {
     [ -n "$WORKER_URL" ] || return 1
@@ -207,9 +210,20 @@ build_payload() {
     nodes_json="$(json_array_from_file "$SOURCES_FILE" nodes)"
     rules_json="$(json_array_from_file "$RULES_FILE" all)"
     vpn_json="$(json_array_from_file "$VPN_FILE" all)"
+    bypass_macs_json="$(json_array_from_file "$MAC_FILE" all)"
+    bypass_ips_json="$(json_array_from_file "$IP_FILE" all)"
     secret_val="$(get_clash_secret | sed 's/\\/\\\\/g; s/"/\\"/g')"
     inc_default="true"
     [ -s "$RULES_FILE" ] && inc_default="false"
+
+    eff_mode="$(resolve_proxy_mode)"
+    case "$eff_mode" in
+        ebpf) worker_mode="ebpf" ;;
+        nft)  worker_mode="nft" ;;
+        *)    worker_mode="legacy" ;;
+    esac
+    ipv6_json="false"
+    [ "${IPV6_PROXY:-0}" = "1" ] && ipv6_json="true"
 
     cat > "$TMP_PAYLOAD" << EOF
 {
@@ -219,7 +233,14 @@ build_payload() {
   "bypass_direct": ${vpn_json},
   "include_default_rules": ${inc_default},
   "clash_secret": "${secret_val}",
-  "ruleset_mode": "local"
+  "ruleset_mode": "local",
+  "proxy_mode": "${worker_mode}",
+  "ebpf_data_plane": "${EBPF_DATA_PLANE:-packet_rewrite}",
+  "lan_interface": "${LAN_IFACE:-br-lan}",
+  "bypass_macs": ${bypass_macs_json},
+  "bypass_ips": ${bypass_ips_json},
+  "base_dir": "${BASE_DIR}",
+  "ipv6_proxy": ${ipv6_json}
 }
 EOF
 }

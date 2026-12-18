@@ -2,13 +2,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-UPSTREAM_DIR="$SCRIPT_DIR/.upstream"
+UPSTREAM_DIR="${UPSTREAM_DIR:-$SCRIPT_DIR/.upstream-ebpf}"
 BUILD_DIR="$SCRIPT_DIR/.build"
 DIST_DIR="$SCRIPT_DIR/dist"
 
-SINGBOX_TAG="${SINGBOX_TAG:-v1.14.8}"
-VERSION="${VERSION:-1.14.8-mi}"
-TAGS="with_quic,with_utls,with_clash_api"
+SINGBOX_REPO="${SINGBOX_REPO:-https://github.com/CHIZI-0618/sing-box.git}"
+SINGBOX_BRANCH="${SINGBOX_BRANCH:-ebpf-inbound}"
+SINGBOX_REF="${SINGBOX_REF:-463f196b5f4c5b59436cec04cb1552286b2d4322}"
+VERSION="${VERSION:-1.15.0-ebpf-mi}"
+TAGS="${TAGS:-with_quic,with_utls,with_clash_api,with_ebpf}"
 GO_BIN="${GO_BIN:-go}"
 
 if ! command -v "$GO_BIN" >/dev/null 2>&1; then
@@ -17,8 +19,16 @@ if ! command -v "$GO_BIN" >/dev/null 2>&1; then
 fi
 
 if [ ! -d "$UPSTREAM_DIR/.git" ]; then
-  echo "==> Cloning SagerNet/sing-box $SINGBOX_TAG..."
-  git clone --depth 1 --branch "$SINGBOX_TAG" https://github.com/SagerNet/sing-box.git "$UPSTREAM_DIR"
+  echo "==> Cloning ${SINGBOX_REPO} (${SINGBOX_BRANCH})..."
+  git clone --depth 1 --branch "$SINGBOX_BRANCH" "$SINGBOX_REPO" "$UPSTREAM_DIR"
+fi
+
+if [ -n "$SINGBOX_REF" ]; then
+  if ! git -C "$UPSTREAM_DIR" cat-file -e "${SINGBOX_REF}^{commit}" 2>/dev/null; then
+    echo "==> Fetching pinned commit ${SINGBOX_REF}..."
+    git -C "$UPSTREAM_DIR" fetch --depth 1 origin "$SINGBOX_REF"
+  fi
+  git -C "$UPSTREAM_DIR" checkout --detach "$SINGBOX_REF"
 fi
 
 echo "==> Preparing clean build workspace..."
@@ -38,10 +48,12 @@ echo "==> Running trafficstats unit tests..."
 LDFLAGS_SHARED="$(cat release/LDFLAGS 2>/dev/null || true)"
 LDFLAGS="-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' ${LDFLAGS_SHARED} -s -w -buildid="
 
-echo "==> Building linux/arm64 (Xiaomi BE6500 Pro / IPQ5322)..."
+echo "==> Building linux/arm64 (Xiaomi BE6500 Pro / OpenWrt 6.18 eBPF, tags=$TAGS)..."
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
   "$GO_BIN" build -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" \
   -o "$DIST_DIR/sing-box-linux-arm64" ./cmd/mi-singbox
+
+gzip -9c "$DIST_DIR/sing-box-linux-arm64" > "$DIST_DIR/sing-box-linux-arm64.gz"
 
 if [ "${BUILD_HOST:-1}" = "1" ]; then
   HOST_OS="$("$GO_BIN" env GOHOSTOS)"

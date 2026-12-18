@@ -2,8 +2,11 @@
 # /data/other/mi-singbox/scripts/mibox — 小米 BE6500 Pro 极简交互式 TUI & CLI 工具
 # 直接输入 `mibox` 打开交互菜单（类似原 crash）；带参数则直接执行子命令
 
-BASE_DIR="/data/other/mi-singbox"
-BIN="$BASE_DIR/bin/sing-box"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BASE_DIR="${BASE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+. "$SCRIPT_DIR/common.sh"
+
+BIN="$(resolve_singbox_bin 2>/dev/null || echo "$BASE_DIR/bin/sing-box")"
 INIT="/etc/init.d/mi-singbox"
 FW="$BASE_DIR/scripts/fw.sh"
 TUNE="$BASE_DIR/scripts/tune.sh"
@@ -26,6 +29,7 @@ C_RED="\033[31m"
 
 load_env() {
     [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+    BIN="$(resolve_singbox_bin 2>/dev/null || echo "$BASE_DIR/bin/sing-box")"
 }
 
 get_secret() {
@@ -160,6 +164,9 @@ cmd_bypass() {
                 echo "无效的 MAC 或 IP: $val" >&2; return 1
             fi
             "$FW" restart
+            if [ "$(resolve_proxy_mode)" = "ebpf" ]; then
+                echo "提示：eBPF 模式下设备白名单写入了 config.json；如需同步更新 eBPF exclude_mac/cidr，请运行 mibox update。"
+            fi
             ;;
         del)
             [ -n "$val" ] || { echo "请指定 MAC 或 IP"; return 1; }
@@ -167,6 +174,9 @@ cmd_bypass() {
             grep -vix "$val" "$IP_FILE" > "${IP_FILE}.tmp" && mv -f "${IP_FILE}.tmp" "$IP_FILE"
             echo "已移除: $val"
             "$FW" restart
+            if [ "$(resolve_proxy_mode)" = "ebpf" ]; then
+                echo "提示：eBPF 模式下请运行 mibox update 以重新生成 config.json 并热重载。"
+            fi
             ;;
         *)
             echo "用法: mibox bypass {list|add <mac|ip>|del <mac|ip>}" >&2; return 1
@@ -212,7 +222,13 @@ draw_header() {
     else
         printf "  状态: ${C_RED}${C_BOLD}● 已停止${C_RESET}\n"
     fi
-    printf "  CPU : %s MHz (%s)  |  模式: TCP REDIRECT + UDP TPROXY\n" "$FREQ_MHZ" "$GOV"
+    PROXY_MODE_NOW="$(resolve_proxy_mode)"
+    case "$PROXY_MODE_NOW" in
+        ebpf) mode_label="eBPF (${EBPF_DATA_PLANE:-packet_rewrite})" ;;
+        nft)  mode_label="nftables (inet mi_singbox)" ;;
+        *)    mode_label="TCP REDIRECT + UDP TPROXY" ;;
+    esac
+    printf "  CPU : %s MHz (%s)  |  模式: %s\n" "$FREQ_MHZ" "$GOV" "$mode_label"
     printf "  面板: ${C_CYAN}http://%s:9999/ui${C_RESET}\n" "$LAN_IP"
     printf "${C_DIM}────────────────────────────────────────────────────────────${C_RESET}\n"
 }
@@ -578,11 +594,12 @@ case "$1" in
     tune) shift; "$TUNE" "$@" ;;
     bench) cmd_bench ;;
     status) cmd_status ;;
+    ebpf-status) "$FW" status ;;
     fw-reload) "$FW" restart ;;
     bypass) shift; cmd_bypass "$@" ;;
     off) cmd_off ;;
     *)
-        echo "用法: mibox [start|stop|restart|reload|update|update-rules|tune|bench|status|fw-reload|bypass|off]"
+        echo "用法: mibox [start|stop|restart|reload|update|update-rules|tune|bench|status|ebpf-status|fw-reload|bypass|off]"
         echo "直接运行 mibox 打开交互式 TUI 控制台。"
         exit 1
         ;;

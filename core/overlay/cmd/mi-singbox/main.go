@@ -58,7 +58,7 @@ func main() {
 	var preFlags []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "run" || a == "check" || a == "version" || a == "-h" || a == "--help" || a == "help" {
+		if a == "run" || a == "check" || a == "version" || a == "ebpf-status" || a == "-h" || a == "--help" || a == "help" {
 			subcmd = a
 			rest = append(preFlags, args[i+1:]...)
 			break
@@ -78,6 +78,13 @@ func main() {
 		nameOnly := fs.Bool("n", false, "print version name only")
 		_ = fs.Parse(rest)
 		printVersion(*nameOnly)
+		return
+	}
+
+	if subcmd == "ebpf-status" {
+		if err := runEBPFStatus(rest); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 
@@ -111,9 +118,10 @@ func main() {
 func printUsage() {
 	fmt.Fprintf(os.Stderr, "mi-singbox (custom trimmed sing-box %s for Xiaomi BE6500 Pro)\n\n", C.Version)
 	fmt.Fprintln(os.Stderr, "Usage:")
-	fmt.Fprintln(os.Stderr, "  sing-box run     [-D dir] [-c file] [-C dir] [--disable-color]")
-	fmt.Fprintln(os.Stderr, "  sing-box check   [-D dir] [-c file] [-C dir]")
-	fmt.Fprintln(os.Stderr, "  sing-box version [-n]")
+	fmt.Fprintln(os.Stderr, "  sing-box run         [-D dir] [-c file] [-C dir] [--disable-color]")
+	fmt.Fprintln(os.Stderr, "  sing-box check       [-D dir] [-c file] [-C dir]")
+	fmt.Fprintln(os.Stderr, "  sing-box ebpf-status [--mode shared|local|all] [--shared-data-plane packet_rewrite|socket_assign] [--interface br-lan] [--ipv6=false] [--json]")
+	fmt.Fprintln(os.Stderr, "  sing-box version     [-n]")
 }
 
 func printVersion(nameOnly bool) {

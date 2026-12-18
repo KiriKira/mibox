@@ -181,7 +181,7 @@ def copy_overlay(build_dir: Path) -> None:
 
 def prune_unused_include_stubs(build_dir: Path) -> None:
     # Remove unused include files that were replaced by our minimal registry
-    keep = {"registry.go", "quic.go", "quic_stub.go", "clashapi.go", "clashapi_stub.go"}
+    keep = {"registry.go", "quic.go", "quic_stub.go", "clashapi.go", "clashapi_stub.go", "ebpf.go", "ebpf_stub.go"}
     inc_dir = build_dir / "include"
     for f in inc_dir.iterdir():
         if f.is_file() and f.name not in keep:

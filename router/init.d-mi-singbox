@@ -4,14 +4,32 @@ START=99
 STOP=10
 USE_PROCD=1
 
-BASE_DIR="/data/other/mi-singbox"
-BIN="$BASE_DIR/bin/sing-box"
+if [ -z "${BASE_DIR:-}" ]; then
+    if grep -q 'rd08_isolated=1' /proc/cmdline 2>/dev/null || [ -d /mnt/other_vol/openwrt/mi-singbox ]; then
+        BASE_DIR="/mnt/other_vol/openwrt/mi-singbox"
+    else
+        BASE_DIR="/data/other/mi-singbox"
+    fi
+fi
+
+[ -f "$BASE_DIR/scripts/common.sh" ] && . "$BASE_DIR/scripts/common.sh"
+
 CONF="$BASE_DIR/etc/config.json"
 CONF_PREV="$BASE_DIR/etc/config.json.prev"
 FW_SCRIPT="$BASE_DIR/scripts/fw.sh"
 TUNE_SCRIPT="$BASE_DIR/scripts/tune.sh"
 
+get_bin() {
+    if command -v resolve_singbox_bin >/dev/null 2>&1; then
+        resolve_singbox_bin
+    else
+        echo "$BASE_DIR/bin/sing-box"
+    fi
+}
+
 validate_or_fallback() {
+    BIN="$(get_bin)"
+    [ -x "$BIN" ] || { logger -t mi-singbox "binary missing: $BIN"; return 1; }
     if [ -s "$CONF" ] && "$BIN" check -D "$BASE_DIR" -c "$CONF" >/tmp/mi-singbox-check.log 2>&1; then
         return 0
     fi
@@ -25,16 +43,16 @@ validate_or_fallback() {
 }
 
 start_service() {
-    [ -x "$BIN" ] || { logger -t mi-singbox "binary missing: $BIN"; return 1; }
+    [ -f "$BASE_DIR/.disabled" ] && return 0
+    BIN="$(get_bin)" || { logger -t mi-singbox "binary missing: $BIN"; return 1; }
     mkdir -p "$BASE_DIR/data" "$BASE_DIR/ruleset" "$BASE_DIR/etc"
     validate_or_fallback || return 1
 
-    # 应用 Linux 5.4 高性能网络缓冲区 + CPU 调优
+    # 应用网络缓冲区、eBPF JIT + CPU 调优
     [ -x "$TUNE_SCRIPT" ] && "$TUNE_SCRIPT" >/dev/null 2>&1 || true
 
     procd_open_instance mi-singbox
     procd_set_param command "$BIN" run -D "$BASE_DIR" -c "$CONF" --disable-color
-    # 1GB RAM 路由器用 GOGC=200 大幅降低 GC CPU 开销，同时 GOMEMLIMIT=256MiB 严控内存上限
     procd_set_param env GOMEMLIMIT=256MiB GOGC=200 TZ=CST-8
     procd_set_param nice -5
     procd_set_param limits nofile="65536 65536"
@@ -57,6 +75,12 @@ start_service() {
 }
 
 stop_service() {
+    # 等待 sing-box 优雅退出并自动摘除 eBPF/socket 钩子，最多 3 秒后做兜底清理
+    i=0
+    while [ "$i" -lt 6 ] && pidof sing-box >/dev/null 2>&1; do
+        sleep 1
+        i=$((i + 1))
+    done
     "$FW_SCRIPT" stop >/dev/null 2>&1 || true
 }
 

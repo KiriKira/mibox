@@ -1,4 +1,4 @@
-import { buildSingboxConfigWithMeta } from './builder.ts';
+import { buildSingboxConfigWithMeta, type EBPFDataPlane, type ProxyMode } from './builder.ts';
 import {
   parseNodeUriEntry,
   parseSubscription,
@@ -45,6 +45,13 @@ interface ConvertRequestBody {
   ruleset_mode?: 'local' | 'remote';
   mux?: MuxPolicy;
   stats_enabled?: boolean;
+  proxy_mode?: ProxyMode;
+  ebpf_data_plane?: EBPFDataPlane;
+  lan_interface?: string;
+  bypass_macs?: string[];
+  bypass_ips?: string[];
+  base_dir?: string;
+  ipv6_proxy?: boolean;
 }
 
 function checkAuth(request: Request, env: Env): boolean {
@@ -375,6 +382,14 @@ export default {
         ...url.searchParams.getAll('bypass'),
       ];
 
+      const rawProxyMode = reqBody.proxy_mode ?? (url.searchParams.get('proxy_mode') as ProxyMode | null) ?? undefined;
+      const proxyMode: ProxyMode | undefined =
+        rawProxyMode === 'ebpf' || rawProxyMode === 'nft' || rawProxyMode === 'legacy' ? rawProxyMode : undefined;
+      const rawDataPlane =
+        reqBody.ebpf_data_plane ?? (url.searchParams.get('ebpf_data_plane') as EBPFDataPlane | null) ?? undefined;
+      const ebpfDataPlane: EBPFDataPlane | undefined =
+        rawDataPlane === 'socket_assign' || rawDataPlane === 'packet_rewrite' ? rawDataPlane : undefined;
+
       const { config, warnings, requiredRulesets } = buildSingboxConfigWithMeta({
         airportNodes,
         customNodes,
@@ -388,6 +403,13 @@ export default {
         directBypassEntries,
         includeDefaultRules: reqBody.include_default_rules,
         statsEnabled: reqBody.stats_enabled,
+        proxyMode,
+        ebpfDataPlane,
+        lanInterface: reqBody.lan_interface,
+        bypassMacs: reqBody.bypass_macs,
+        bypassIps: reqBody.bypass_ips,
+        baseDir: reqBody.base_dir,
+        ipv6Proxy: reqBody.ipv6_proxy,
       });
 
       return new Response(JSON.stringify(config, null, 2), {
