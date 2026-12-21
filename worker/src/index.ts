@@ -51,6 +51,7 @@ interface ConvertRequestBody {
   bypass_macs?: string[];
   bypass_ips?: string[];
   base_dir?: string;
+  bypass_dir?: string;
   ipv6_proxy?: boolean;
 }
 
@@ -409,6 +410,7 @@ export default {
         bypassMacs: reqBody.bypass_macs,
         bypassIps: reqBody.bypass_ips,
         baseDir: reqBody.base_dir,
+        bypassDir: reqBody.bypass_dir,
         ipv6Proxy: reqBody.ipv6_proxy,
       });
 

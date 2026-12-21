@@ -3,7 +3,6 @@
 # 直接输入 `mibox` 打开交互菜单（类似原 crash）；带参数则直接执行子命令
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BASE_DIR="${BASE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 . "$SCRIPT_DIR/common.sh"
 
 BIN="$(resolve_singbox_bin 2>/dev/null || echo "$BASE_DIR/bin/sing-box")"
@@ -13,11 +12,11 @@ TUNE="$BASE_DIR/scripts/tune.sh"
 UPD="$BASE_DIR/scripts/update.sh"
 ENV_FILE="$BASE_DIR/etc/env.conf"
 CONF="$BASE_DIR/etc/config.json"
-SOURCES_FILE="$BASE_DIR/etc/sources.conf"
-RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
-VPN_FILE="$BASE_DIR/etc/vpn_bypass.conf"
-MAC_FILE="$BASE_DIR/etc/bypass.mac"
-IP_FILE="$BASE_DIR/etc/bypass.ip"
+SOURCES_FILE="$SHARED_ETC_DIR/sources.conf"
+RULES_FILE="$SHARED_ETC_DIR/custom_rules.conf"
+VPN_FILE="$SHARED_ETC_DIR/vpn_bypass.conf"
+MAC_FILE="$SHARED_ETC_DIR/bypass.mac"
+IP_FILE="$SHARED_ETC_DIR/bypass.ip"
 
 C_RESET="\033[0m"
 C_BOLD="\033[1m"

@@ -8,7 +8,6 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BASE_DIR="${BASE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 . "$SCRIPT_DIR/common.sh"
 
 BIN="$(resolve_singbox_bin 2>/dev/null || echo "$BASE_DIR/bin/sing-box")"
@@ -18,13 +17,13 @@ TMP_CONF="/tmp/mi-singbox-new.json"
 TMP_HEADERS="/tmp/mi-singbox-headers.txt"
 TMP_PAYLOAD="/tmp/mi-singbox-payload.json"
 ENV_FILE="$BASE_DIR/etc/env.conf"
-SOURCES_FILE="$BASE_DIR/etc/sources.conf"
-RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
-VPN_FILE="$BASE_DIR/etc/vpn_bypass.conf"
-MAC_FILE="$BASE_DIR/etc/bypass.mac"
-IP_FILE="$BASE_DIR/etc/bypass.ip"
+SOURCES_FILE="$SHARED_ETC_DIR/sources.conf"
+RULES_FILE="$SHARED_ETC_DIR/custom_rules.conf"
+VPN_FILE="$SHARED_ETC_DIR/vpn_bypass.conf"
+MAC_FILE="$SHARED_ETC_DIR/bypass.mac"
+IP_FILE="$SHARED_ETC_DIR/bypass.ip"
 FW_SCRIPT="$BASE_DIR/scripts/fw.sh"
-RULESETS_JSON="$BASE_DIR/data/rulesets.json"
+RULESETS_JSON="$SHARED_DATA_DIR/rulesets.json"
 
 DEFAULT_RULESET_TAGS="private cn cnip ai youtube netflix netflixip telegramip media mediaip google-cn apple-cn microsoft-cn games-cn games proxy"
 
@@ -240,6 +239,7 @@ build_payload() {
   "bypass_macs": ${bypass_macs_json},
   "bypass_ips": ${bypass_ips_json},
   "base_dir": "${BASE_DIR}",
+  "bypass_dir": "${SHARED_ETC_DIR}",
   "ipv6_proxy": ${ipv6_json}
 }
 EOF
@@ -273,8 +273,9 @@ update_rules() {
         curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp_cn" "$CN_URL" 2>/dev/null || true
     fi
     if [ -s "$tmp_cn" ] && [ "$(wc -l < "$tmp_cn")" -gt 500 ]; then
-        mv -f "$tmp_cn" "$BASE_DIR/data/cn_ip.txt"
-        echo "cn_ip.txt updated ($(wc -l < "$BASE_DIR/data/cn_ip.txt") entries)"
+        mkdir -p "$SHARED_DATA_DIR"
+        mv -f "$tmp_cn" "$SHARED_DATA_DIR/cn_ip.txt"
+        echo "cn_ip.txt updated ($(wc -l < "$SHARED_DATA_DIR/cn_ip.txt") entries)"
     else
         rm -f "$tmp_cn"
     fi

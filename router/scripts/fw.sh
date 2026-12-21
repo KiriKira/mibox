@@ -8,7 +8,6 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BASE_DIR="${BASE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 . "$SCRIPT_DIR/common.sh"
 
 LAN_IFACE="${LAN_IFACE:-br-lan}"
@@ -26,11 +25,11 @@ CN_IP_BYPASS="${CN_IP_BYPASS:-1}"
 EBPF_DATA_PLANE="${EBPF_DATA_PLANE:-packet_rewrite}"
 IPV6_PROXY="${IPV6_PROXY:-0}"
 
-BYPASS_MAC_FILE="$BASE_DIR/etc/bypass.mac"
-BYPASS_IP_FILE="$BASE_DIR/etc/bypass.ip"
-VPN_BYPASS_FILE="$BASE_DIR/etc/vpn_bypass.conf"
-CUSTOM_RULES_FILE="$BASE_DIR/etc/custom_rules.conf"
-CN_IP_FILE="$BASE_DIR/data/cn_ip.txt"
+BYPASS_MAC_FILE="$SHARED_ETC_DIR/bypass.mac"
+BYPASS_IP_FILE="$SHARED_ETC_DIR/bypass.ip"
+VPN_BYPASS_FILE="$SHARED_ETC_DIR/vpn_bypass.conf"
+CUSTOM_RULES_FILE="$SHARED_ETC_DIR/custom_rules.conf"
+CN_IP_FILE="$SHARED_DATA_DIR/cn_ip.txt"
 # 放行标准 VPN (WireGuard/IPsec/OpenVPN/Tailscale)、UU STUN/TURN (3478/5349)、Cloudflare Tunnel (7844)
 VPN_PORTS="500,1194,1701,1723,3478,4500,5349,7844,41641,51820"
 

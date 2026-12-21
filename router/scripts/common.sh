@@ -33,7 +33,20 @@ if [ -z "${BASE_DIR:-}" ]; then
     fi
 fi
 
-# 优先读取 env.conf
+# 跨系统共享目录（bin / scripts / ui / ruleset / 共享规则与订阅列表）：
+# 原厂 5.4 下若存在 /data/other_vol/openwrt/mi-singbox/etc，自动共用其中的规则、订阅、绕过列表与 ruleset，
+# 仅将 env.conf / config.json / cache.db / traffic_stats.json.gz 保留在各自 BASE_DIR 中隔离。
+if [ -n "${MI_SHARED_BASE_DIR:-}" ]; then
+    SHARED_BASE_DIR="$MI_SHARED_BASE_DIR"
+elif [ "$IS_OPENWRT_618" = "0" ] && [ -d /data/other_vol/openwrt/mi-singbox/etc ]; then
+    SHARED_BASE_DIR="/data/other_vol/openwrt/mi-singbox"
+else
+    SHARED_BASE_DIR="$BASE_DIR"
+fi
+SHARED_ETC_DIR="${MI_SHARED_ETC_DIR:-$SHARED_BASE_DIR/etc}"
+SHARED_DATA_DIR="${MI_SHARED_DATA_DIR:-$SHARED_BASE_DIR/data}"
+
+# 优先读取当前系统专属的 env.conf（区分 5.4 iptables 与 6.18 ebpf 模式）
 [ -f "$BASE_DIR/etc/env.conf" ] && . "$BASE_DIR/etc/env.conf"
 
 # 兼容 gzip 压缩二进制以节省 /mnt/other_vol 闪存空间

@@ -28,6 +28,7 @@ export interface BuildConfigOptions {
   bypassMacs?: string[];
   bypassIps?: string[];
   baseDir?: string;
+  bypassDir?: string;
   ipv6Proxy?: boolean;
 }
 
@@ -447,6 +448,7 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
 
   const isEbpfMode = opts.proxyMode === 'ebpf';
   const baseDir = (opts.baseDir || '/data/other/mi-singbox').replace(/\/+$/, '');
+  const bypassDir = (opts.bypassDir || `${baseDir}/etc`).replace(/\/+$/, '');
   const dnsHostsPaths = baseDir.startsWith('/mnt/other_vol')
     ? ['/etc/hosts']
     : ['/data/etc/custom_hosts', '/etc/hosts'];
@@ -696,7 +698,7 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
         retention_days: 30,
         max_targets_per_day: 3000,
         update_script: `${baseDir}/scripts/update.sh`,
-        bypass_dir: `${baseDir}/etc`,
+        bypass_dir: bypassDir,
         config_path: `${baseDir}/etc/config.json`,
       },
     },

@@ -2,7 +2,6 @@
 # mi-singbox 内核网络缓冲区、eBPF JIT 与 CPU 调优脚本
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BASE_DIR="${BASE_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 . "$SCRIPT_DIR/common.sh"
 
 CPU_GOVERNOR="${CPU_GOVERNOR:-performance}"
