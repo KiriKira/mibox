@@ -38,7 +38,8 @@ func Context(ctx context.Context) context.Context {
 func InboundRegistry() *inbound.Registry {
 	registry := inbound.NewRegistry()
 
-	// Transparent proxy (TCP REDIRECT + UDP TPROXY) & DNS hijack
+	// Transparent proxy (eBPF shared/local + legacy TCP REDIRECT / UDP TPROXY) & DNS hijack
+	registerEBPFInbound(registry)
 	redirect.RegisterRedirect(registry)
 	redirect.RegisterTProxy(registry)
 	direct.RegisterInbound(registry)

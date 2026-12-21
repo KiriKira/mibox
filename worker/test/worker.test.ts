@@ -17,9 +17,18 @@ function makeMinimalSrs(): Buffer {
   return Buffer.concat([Buffer.from([0x53, 0x52, 0x53, 0x01]), zlib.deflateSync(Buffer.from([0x00]))]);
 }
 
-function runSingboxCheckWithLocalSrs(cfg: Record<string, unknown>): void {
+function runSingboxCheckWithLocalSrs(cfg: Record<string, unknown>, requireEbpf = false): void {
   const hostBin = path.resolve(import.meta.dirname, '../../core/dist/sing-box-linux-amd64');
   if (!fs.existsSync(hostBin)) return;
+  if (requireEbpf) {
+    const verOut = execFileSync(hostBin, ['version'], { encoding: 'utf8', stdio: 'pipe' });
+    if (!verOut.includes('with_ebpf')) {
+      if (process.env.REQUIRE_EBPF_BINARY === '1') {
+        throw new Error(`Expected host sing-box binary built with with_ebpf, got:\n${verOut}`);
+      }
+      return;
+    }
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mi-sb-test-'));
   const rsDir = path.join(tmpDir, 'ruleset');
   fs.mkdirSync(rsDir, { recursive: true });
@@ -552,4 +561,64 @@ test('GET /sets and GET /ruleset/:tag.srs return catalog and proxy binary SRS wi
       includeDefaultRules: false,
     })
   );
+});
+
+test('proxy_mode=ebpf generates clean eBPF shared inbound, pre-sniff DNS hijack, and parameterized 6.18 paths', async () => {
+  const req = new Request('https://sub.example.workers.dev/convert?token=secret123', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nodes: ['trojan://pw@hk1.example.com:443?sni=hk1.example.com#HK-1'],
+      include_default_rules: false,
+      proxy_mode: 'ebpf',
+      ebpf_data_plane: 'packet_rewrite',
+      lan_interface: 'br-lan',
+      bypass_macs: ['AA:BB:CC:DD:EE:FF'],
+      bypass_ips: ['192.168.31.217', '192.168.31.128/30'],
+      base_dir: '/mnt/other_vol/openwrt/mi-singbox',
+      ipv6_proxy: false,
+    }),
+  });
+
+  const res = await worker.fetch(req, { ACCESS_TOKEN: 'secret123' });
+  assert.equal(res.status, 200);
+  const cfg = JSON.parse(await res.text());
+
+  // 1. Inbounds must be mixed-in + ebpf-in only (no redirect-in / tproxy-in / dns-in)
+  assert.equal(cfg.inbounds.length, 2);
+  assert.equal(cfg.inbounds[0].type, 'mixed');
+  const ebpfIn = cfg.inbounds[1];
+  assert.equal(ebpfIn.type, 'ebpf');
+  assert.equal(ebpfIn.tag, 'ebpf-in');
+  assert.deepEqual(ebpfIn.local, { enabled: false });
+  assert.equal(ebpfIn.shared.enabled, true);
+  assert.equal(ebpfIn.shared.data_plane, 'packet_rewrite');
+  assert.deepEqual(ebpfIn.shared.interface, ['br-lan']);
+  assert.equal(ebpfIn.shared.ipv6, false);
+  assert.deepEqual(ebpfIn.shared.bypass_rule_set, ['cnip']);
+  assert.deepEqual(ebpfIn.shared.exclude_mac_address, ['aa:bb:cc:dd:ee:ff']);
+  assert.deepEqual(ebpfIn.shared.exclude_source_cidr, ['192.168.31.217/32', '192.168.31.128/30']);
+  assert.equal(ebpfIn.fakeip_icmp, 'reply');
+
+  // 2. First route rule must be ebpf-in port 53 hijack-dns ahead of sniff
+  assert.deepEqual(cfg.route.rules[0], { inbound: ['ebpf-in'], port: 53, action: 'hijack-dns' });
+  assert.equal(cfg.route.rules[1].action, 'sniff');
+
+  // 3. OpenWrt 6.18 isolated base_dir paths
+  assert.equal(cfg.experimental.traffic_stats.update_script, '/mnt/other_vol/openwrt/mi-singbox/scripts/update.sh');
+  assert.equal(cfg.experimental.traffic_stats.bypass_dir, '/mnt/other_vol/openwrt/mi-singbox/etc');
+  assert.equal(cfg.experimental.traffic_stats.config_path, '/mnt/other_vol/openwrt/mi-singbox/etc/config.json');
+  assert.deepEqual(cfg.dns.servers[0].path, ['/etc/hosts']);
+
+  // Also test socket_assign variant & sing-box check (when host binary with_ebpf is available)
+  const saCfg = buildSingboxConfig({
+    airportNodes: [{ type: 'trojan', tag: 'T1', server: 't.example.com', server_port: 443, password: 'x' }],
+    proxyMode: 'ebpf',
+    ebpfDataPlane: 'socket_assign',
+    includeDefaultRules: false,
+  });
+  assert.equal((saCfg.inbounds as Array<{ shared: { data_plane: string } }>)[1].shared.data_plane, 'socket_assign');
+
+  runSingboxCheckWithLocalSrs(cfg, true);
+  runSingboxCheckWithLocalSrs(saCfg, true);
 });

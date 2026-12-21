@@ -1,3 +1,6 @@
 #!/bin/sh
-# 兼容别名：转发到 mibox
+# 兼容别名：自动探测 6.18 / 5.4 目录并转发到 mibox
+if [ -x /mnt/other_vol/openwrt/mi-singbox/scripts/mibox ]; then
+    exec /mnt/other_vol/openwrt/mi-singbox/scripts/mibox "$@"
+fi
 exec /data/other/mi-singbox/scripts/mibox "$@"

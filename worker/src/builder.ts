@@ -2,6 +2,9 @@ import { applyMultiplex, deduplicateTags, type CustomNodeInput, type MuxPolicy, 
 import { compileDirectBypassEntries, compileRuleLines, extractProxyNodeBypasses } from './rules.ts';
 import { BUILTIN_RULESETS, getRulesetByTag, type RulesetEntry } from './rulesets.ts';
 
+export type ProxyMode = 'legacy' | 'nft' | 'ebpf';
+export type EBPFDataPlane = 'packet_rewrite' | 'socket_assign';
+
 export interface BuildConfigOptions {
   airportNodes: SingboxOutbound[];
   customNodes?: CustomNodeInput[];
@@ -19,6 +22,14 @@ export interface BuildConfigOptions {
   /** Disable built-in default ShellCrash migrated rules when caller provides full customRuleLines */
   includeDefaultRules?: boolean;
   statsEnabled?: boolean;
+  proxyMode?: ProxyMode;
+  ebpfDataPlane?: EBPFDataPlane;
+  lanInterface?: string;
+  bypassMacs?: string[];
+  bypassIps?: string[];
+  baseDir?: string;
+  bypassDir?: string;
+  ipv6Proxy?: boolean;
 }
 
 export interface BuildConfigResult {
@@ -435,7 +446,23 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     requiredRulesets.push(entry);
   }
 
+  const isEbpfMode = opts.proxyMode === 'ebpf';
+  const baseDir = (opts.baseDir || '/data/other/mi-singbox').replace(/\/+$/, '');
+  const bypassDir = (opts.bypassDir || `${baseDir}/etc`).replace(/\/+$/, '');
+  const dnsHostsPaths = baseDir.startsWith('/mnt/other_vol')
+    ? ['/etc/hosts']
+    : ['/data/etc/custom_hosts', '/etc/hosts'];
+
+  const ebpfExcludeMacs = (opts.bypassMacs || [])
+    .map((m) => m.trim().toLowerCase())
+    .filter((m) => /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m));
+  const ebpfExcludeCidrs = (opts.bypassIps || [])
+    .map((ip) => ip.trim())
+    .filter(Boolean)
+    .map((ip) => (ip.includes('/') ? ip : ip.includes(':') ? `${ip}/128` : `${ip}/32`));
+
   const routeRules: Record<string, unknown>[] = [
+    ...(isEbpfMode ? [{ inbound: ['ebpf-in'], port: 53, action: 'hijack-dns' }] : []),
     // FakeIP connections already have Destination rewritten to FQDN (ip_version == 0) before route.rules,
     // so requiring ip_version 4|6 restricts sniff to real-IP connections on common web/QUIC ports
     // (avoids stalling non-standard server-first ports & skips redundant sniff on FakeIP/domain traffic).
@@ -491,44 +518,78 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     { rule_set: ['proxy'], outbound: '🚀 节点选择' },
   ];
 
+  const inbounds: Record<string, unknown>[] = isEbpfMode
+    ? [
+        {
+          type: 'mixed',
+          tag: 'mixed-in',
+          listen: '::',
+          listen_port: 7890,
+        },
+        {
+          type: 'ebpf',
+          tag: 'ebpf-in',
+          network: ['tcp', 'udp'],
+          udp_timeout: '5m',
+          tc_priority: 1,
+          fakeip_icmp: 'reply',
+          local: {
+            enabled: false,
+          },
+          shared: {
+            enabled: true,
+            data_plane: opts.ebpfDataPlane === 'socket_assign' ? 'socket_assign' : 'packet_rewrite',
+            dns_mode: 'respect_policy',
+            interface: [opts.lanInterface || 'br-lan'],
+            ipv6: Boolean(opts.ipv6Proxy),
+            bypass_private_address: true,
+            bypass_rule_set: ['cnip'],
+            bypass_port: [500, 1194, 1701, 1723, 3478, 4500, 5349, 7844, 41641, 51820],
+            ...(ebpfExcludeMacs.length > 0 ? { exclude_mac_address: ebpfExcludeMacs } : {}),
+            ...(ebpfExcludeCidrs.length > 0 ? { exclude_source_cidr: ebpfExcludeCidrs } : {}),
+          },
+        },
+      ]
+    : [
+        {
+          type: 'mixed',
+          tag: 'mixed-in',
+          listen: '::',
+          listen_port: 7890,
+        },
+        {
+          type: 'direct',
+          tag: 'dns-in',
+          listen: '::',
+          listen_port: 1053,
+        },
+        {
+          type: 'redirect',
+          tag: 'redirect-in',
+          listen: '::',
+          listen_port: 7892,
+        },
+        {
+          type: 'tproxy',
+          tag: 'tproxy-in',
+          listen: '::',
+          listen_port: 7893,
+          network: 'udp',
+        },
+      ];
+
   const config: Record<string, unknown> = {
     log: {
       level: 'info',
       timestamp: true,
     },
-    inbounds: [
-      {
-        type: 'mixed',
-        tag: 'mixed-in',
-        listen: '::',
-        listen_port: 7890,
-      },
-      {
-        type: 'direct',
-        tag: 'dns-in',
-        listen: '::',
-        listen_port: 1053,
-      },
-      {
-        type: 'redirect',
-        tag: 'redirect-in',
-        listen: '::',
-        listen_port: 7892,
-      },
-      {
-        type: 'tproxy',
-        tag: 'tproxy-in',
-        listen: '::',
-        listen_port: 7893,
-        network: 'udp',
-      },
-    ],
+    inbounds,
     dns: {
       servers: [
         {
           type: 'hosts',
           tag: 'dns_hosts',
-          path: ['/data/etc/custom_hosts', '/etc/hosts'],
+          path: dnsHostsPaths,
           predefined: {
             localhost: ['127.0.0.1', '::1'],
             'time.android.com': '203.107.6.88',
@@ -636,9 +697,9 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
         flush_interval: '5m',
         retention_days: 30,
         max_targets_per_day: 3000,
-        update_script: '/data/other/mi-singbox/scripts/update.sh',
-        bypass_dir: '/data/other/mi-singbox/etc',
-        config_path: '/data/other/mi-singbox/etc/config.json',
+        update_script: `${baseDir}/scripts/update.sh`,
+        bypass_dir: bypassDir,
+        config_path: `${baseDir}/etc/config.json`,
       },
     },
   };

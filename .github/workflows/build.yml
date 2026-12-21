@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/ebpf-openwrt618']
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -66,7 +66,7 @@ jobs:
           if-no-files-found: error
 
   core:
-    name: core · sing-box linux/arm64
+    name: core · sing-box eBPF (arm64 + host)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -74,21 +74,56 @@ jobs:
         with:
           go-version: '1.26.x'
           cache: false
-      - name: Build (clone SagerNet/sing-box v1.14.8 + overlay/patches)
+      - name: Build (clone CHIZI-0618/sing-box ebpf-inbound + overlay/patches)
         env:
-          BUILD_HOST: '0'
+          BUILD_HOST: '1'
         run: ./core/build.sh
-      - name: Verify binary
-        run: file ./core/dist/sing-box-linux-arm64
+      - name: Verify binaries & eBPF tags
+        run: |
+          file ./core/dist/sing-box-linux-arm64
+          file ./core/dist/sing-box-linux-amd64
+          ./core/dist/sing-box-linux-amd64 version | tee /tmp/sb-ver.txt
+          grep -q 'with_ebpf' /tmp/sb-ver.txt
       - uses: actions/upload-artifact@v7
         with:
           name: sing-box-linux-arm64
-          path: core/dist/sing-box-linux-arm64
+          path: |
+            core/dist/sing-box-linux-arm64
+            core/dist/sing-box-linux-arm64.gz
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sing-box-host-amd64
+          path: core/dist/sing-box-linux-amd64
+          if-no-files-found: error
+
+  verify-ebpf-config:
+    name: verify · worker configs vs real with_ebpf sing-box check
+    needs: [worker, core]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: sing-box-host-amd64
+          path: core/dist
+      - run: chmod +x core/dist/sing-box-linux-amd64
+      - name: Validate legacy & eBPF configs with compiled sing-box binary
+        working-directory: worker
+        env:
+          REQUIRE_EBPF_BINARY: '1'
+        run: |
+          npm ci
+          npm test
 
   package:
     name: package · mibox bundle
-    needs: [worker, webui, core]
+    needs: [worker, webui, core, verify-ebpf-config]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -107,6 +142,7 @@ jobs:
           cp -a install.sh router staging/bundle/
           mkdir -p staging/bundle/core/dist staging/bundle/webui
           cp staging/core/dist/sing-box-linux-arm64 staging/bundle/core/dist/
+          cp staging/core/dist/sing-box-linux-arm64.gz staging/bundle/core/dist/
           cp -a staging/webui/dist staging/bundle/webui/dist
           (cd staging/bundle && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS)
           OUT="mibox-${GITHUB_SHA::8}.tar.gz"
@@ -123,9 +159,9 @@ jobs:
       - name: Summary
         run: |
           {
-            echo "### mibox build"
+            echo "### mibox eBPF build"
             echo ""
-            echo "- sing-box: $(du -h staging/core/dist/sing-box-linux-arm64 | cut -f1) linux/arm64"
+            echo "- sing-box: $(du -h staging/core/dist/sing-box-linux-arm64 | cut -f1) (gz: $(du -h staging/core/dist/sing-box-linux-arm64.gz | cut -f1)) linux/arm64"
             echo "- webui dist: $(du -sh staging/webui/dist | cut -f1)"
             echo "- bundle: $OUT"
             echo "- sha256: $(cut -d' ' -f1 mibox.tar.gz.sha256)"

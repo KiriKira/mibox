@@ -1,5 +1,6 @@
 # Build artifacts and upstream clones
 core/.upstream/
+core/.upstream-ebpf/
 core/.build/
 core/dist/
 

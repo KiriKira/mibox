@@ -7,9 +7,9 @@ ENV_FILE="$BASE_DIR/etc/env.conf"
 INIT_SRC="$BASE_DIR/init.d-mi-singbox"
 INIT_DST="/etc/init.d/mi-singbox"
 
-# 1. 等待 /data/other 加密分区挂载完成
+# 1. 等待 /data/other 加密分区挂载完成（兼容未压缩 bin/sing-box 与共用 bin/sing-box.gz）
 i=0
-while [ ! -x "$BASE_DIR/bin/sing-box" ]; do
+while [ ! -x "$BASE_DIR/bin/sing-box" ] && [ ! -f "$BASE_DIR/bin/sing-box.gz" ]; do
     [ "$i" -ge 30 ] && exit 0
     i=$((i + 1))
     sleep 2
