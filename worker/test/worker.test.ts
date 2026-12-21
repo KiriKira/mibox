@@ -621,4 +621,19 @@ test('proxy_mode=ebpf generates clean eBPF shared inbound, pre-sniff DNS hijack,
 
   runSingboxCheckWithLocalSrs(cfg, true);
   runSingboxCheckWithLocalSrs(saCfg, true);
+
+  // Also test eBPF dual-stack (ipv6_proxy=true): ZeroTier/Tailscale bypass + raw overseas IPv6 fast-fallback reject
+  const v6Cfg = buildSingboxConfig({
+    airportNodes: [{ type: 'trojan', tag: 'T1', server: 't.example.com', server_port: 443, password: 'x' }],
+    proxyMode: 'ebpf',
+    ipv6Proxy: true,
+    includeDefaultRules: false,
+  });
+  const v6Ebpf = (v6Cfg.inbounds as Array<{ shared: { ipv6: boolean; bypass_port: number[] } }>)[1];
+  assert.equal(v6Ebpf.shared.ipv6, true);
+  assert.ok(v6Ebpf.shared.bypass_port.includes(9993));
+  const v6Rules = (v6Cfg.route as { rules: Array<Record<string, unknown>> }).rules;
+  assert.ok(v6Rules.some((r) => Array.isArray(r.source_port) && r.source_port.includes(41641) && r.outbound === 'DIRECT'));
+  assert.ok(v6Rules.some((r) => Array.isArray(r.inbound) && r.inbound.includes('ebpf-in') && r.ip_version === 6 && r.action === 'reject' && r.no_drop === true));
+  runSingboxCheckWithLocalSrs(v6Cfg, true);
 });

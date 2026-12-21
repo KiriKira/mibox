@@ -221,8 +221,10 @@ build_payload() {
         nft)  worker_mode="nft" ;;
         *)    worker_mode="legacy" ;;
     esac
+    ipv6_default=0
+    [ "$eff_mode" = "ebpf" ] && ipv6_default=1
     ipv6_json="false"
-    [ "${IPV6_PROXY:-0}" = "1" ] && ipv6_json="true"
+    [ "${IPV6_PROXY:-$ipv6_default}" = "1" ] && ipv6_json="true"
 
     cat > "$TMP_PAYLOAD" << EOF
 {

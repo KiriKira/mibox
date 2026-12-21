@@ -23,21 +23,23 @@ FAKEIP_CIDR="${FAKEIP_CIDR:-198.18.0.0/15}"
 COMMON_PORTS="${COMMON_PORTS:-22,80,143,194,443,465,587,853,993,995,5222,8080,8443,7531}"
 CN_IP_BYPASS="${CN_IP_BYPASS:-1}"
 EBPF_DATA_PLANE="${EBPF_DATA_PLANE:-packet_rewrite}"
-IPV6_PROXY="${IPV6_PROXY:-0}"
 
 BYPASS_MAC_FILE="$SHARED_ETC_DIR/bypass.mac"
 BYPASS_IP_FILE="$SHARED_ETC_DIR/bypass.ip"
 VPN_BYPASS_FILE="$SHARED_ETC_DIR/vpn_bypass.conf"
 CUSTOM_RULES_FILE="$SHARED_ETC_DIR/custom_rules.conf"
 CN_IP_FILE="$SHARED_DATA_DIR/cn_ip.txt"
-# 放行标准 VPN (WireGuard/IPsec/OpenVPN/Tailscale)、UU STUN/TURN (3478/5349)、Cloudflare Tunnel (7844)
-VPN_PORTS="500,1194,1701,1723,3478,4500,5349,7844,41641,51820"
+# 放行标准 VPN (WireGuard/IPsec/OpenVPN/Tailscale/ZeroTier)、UU STUN/TURN (3478/5349)、Cloudflare Tunnel (7844)
+VPN_PORTS="500,1194,1701,1723,3478,4500,5349,7844,9993,41641,51820"
 
 SET_DIRECT="mi_direct_ip"
 SET_BMAC="mi_bypass_mac"
 SET_BIP="mi_bypass_ip"
 
 MODE="$(resolve_proxy_mode)"
+if [ -z "${IPV6_PROXY:-}" ]; then
+    if [ "$MODE" = "ebpf" ]; then IPV6_PROXY=1; else IPV6_PROXY=0; fi
+fi
 
 log_msg() {
     logger -t mi-singbox-fw "$1" 2>/dev/null || true

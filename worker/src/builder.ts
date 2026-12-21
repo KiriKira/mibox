@@ -492,8 +492,9 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     { clash_mode: 'Direct', outbound: 'DIRECT' },
     { clash_mode: 'Global', outbound: 'GLOBAL' },
     { ip_is_private: true, outbound: 'DIRECT' },
-    // Standard VPN, STUN/TURN (UU game booster), & Cloudflare Tunnel ports always DIRECT
-    { port: [500, 1194, 1701, 1723, 3478, 4500, 5349, 7844, 41641, 51820], outbound: 'DIRECT' },
+    // Standard VPN (WireGuard/IPsec/OpenVPN/Tailscale/ZeroTier), STUN/TURN (UU), & Cloudflare Tunnel ports always DIRECT
+    { port: [500, 1194, 1701, 1723, 3478, 4500, 5349, 7844, 9993, 41641, 51820], outbound: 'DIRECT' },
+    { source_port: [9993, 41641], outbound: 'DIRECT' },
     // Cloudflare Tunnel & NetEase UU control domains always DIRECT
     { domain_suffix: ['argotunnel.com', 'cftunnel.com', 'cfargotunnel.com', 'uu.163.com'], outbound: 'DIRECT' },
     // Proxy servers (anti-double-tunnel) & VPN gateways always DIRECT
@@ -503,6 +504,16 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     ...compiledRules.routeRules,
     // Binary .srs rule-sets
     { rule_set: ['private'], outbound: 'DIRECT' },
+    // Under eBPF dual-stack (ipv6_proxy=true), IPv6 DNS (port 53) is hijacked and returns empty AAAA + IPv4 FakeIP
+    // for proxied domains, while CN/direct/VPN/homelab IPv6 stays native DIRECT. For any remaining overseas raw IPv6
+    // (e.g. Android DoH bypassing port 53), send an instant TCP RST / ICMPv6 unreachable so Happy Eyeballs falls back
+    // to IPv4 in <1ms — preventing hangs when a URLTest/Selector picks an IPv4-only ([4]) proxy node.
+    ...(isEbpfMode && opts.ipv6Proxy
+      ? [
+          { rule_set: ['cn', 'cnip'], ip_version: 6, outbound: '🎯 全球直连' },
+          { inbound: ['ebpf-in'], ip_version: 6, action: 'reject', method: 'default', no_drop: true },
+        ]
+      : []),
     { rule_set: ['ai'], outbound: '🤖 AI 平台' },
     { rule_set: ['youtube'], outbound: '📹 油管视频' },
     { rule_set: ['netflix', 'netflixip'], outbound: '🎥 奈飞视频' },
@@ -544,7 +555,7 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
             ipv6: Boolean(opts.ipv6Proxy),
             bypass_private_address: true,
             bypass_rule_set: ['cnip'],
-            bypass_port: [500, 1194, 1701, 1723, 3478, 4500, 5349, 7844, 41641, 51820],
+            bypass_port: [500, 1194, 1701, 1723, 3478, 4500, 5349, 7844, 9993, 41641, 51820],
             ...(ebpfExcludeMacs.length > 0 ? { exclude_mac_address: ebpfExcludeMacs } : {}),
             ...(ebpfExcludeCidrs.length > 0 ? { exclude_source_cidr: ebpfExcludeCidrs } : {}),
           },
