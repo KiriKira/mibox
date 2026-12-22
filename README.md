@@ -39,9 +39,27 @@ cd webui && npm run dev
 cd worker && npm test
 ```
 
-### 内核瘦身与统计接口
+### 内核瘦身
 
 `core/build.sh` 默认运行 `core/slim.py`，去掉这台路由器用不到的部分：本机（cgroup）平面的 eBPF 对象、Hysteria2 realm 的 UPnP / NAT-PMP、pprof / expvar、D-Bus（systemd-resolved、NetworkManager 等）、面板在线下载；并对只在启动或打开面板时运行的包关闭内联。数据通路不受影响。需要完整版时用 `SLIM=0 ./core/build.sh`。
+
+### eBPF 数据面的改动
+
+`core/ebpf/` 里是对上游 packet-rewrite 数据面的修改，两种构建（`SLIM=1` / `SLIM=0`）都会打上：
+
+- **外网连进来的连接**（端口转发、IPv6 直连）按原路返回，不再被代理截走。TCP 看 SYN；UDP 由出口程序记住直连过来的对端，内核刚启动的 3 秒内不记，免得把正在走代理的流误认成直连。不需要额外的内核选项。
+- **BT / DHT** 这类一个 UDP 端口对大量目标的流量，每个会话最多占 1024 条流表，超出时淘汰最久没用的。用户态来不及认领的条目也会更快回收。
+- 从局域网发来、源或目标是 `127.0.0.0/8` 的包一律丢弃。
+
+改了 `sing-ebpf.patch` 里的 C 代码后，要用 `core/ebpf/generate.sh` 重新编译 `shared_network_bpfel.o`（需要 clang），否则构建会报错。
+
+数据面测试会在独立的网络命名空间里搭出局域网、路由器和外网，跑完整内核（需要 root 和 Linux 6.6 以上）：
+
+```bash
+cd core/.build && MIBOX_DATAPLANE_TEST=1 go test -tags with_quic,with_utls,with_clash_api,with_ebpf -ldflags=-checklinkname=0 -v -run TestDataPlane ./cmd/mi-singbox
+```
+
+### 面板接口
 
 | 接口 | 用途 |
 |---|---|

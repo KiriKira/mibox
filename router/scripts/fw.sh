@@ -145,6 +145,8 @@ fw_stop() {
         if command -v tc >/dev/null 2>&1; then
             tc qdisc del dev "$LAN_IFACE" clsact 2>/dev/null || true
         fi
+        # 内核正常退出会自行还原；被 SIGKILL / OOM 杀掉时会残留为 1
+        echo 0 2>/dev/null > "/proc/sys/net/ipv4/conf/$LAN_IFACE/route_localnet" || true
     fi
 }
 

@@ -22,8 +22,10 @@ RENDER = "github.com/go-chi/render"
 
 def localize(build_dir: Path, go: str, module: str) -> Path:
     """Copy a dependency into the build tree so it can be patched, and point go.mod at it."""
-    info = json.loads(subprocess.check_output([go, "mod", "download", "-json", module], cwd=build_dir))
     dst = build_dir / "third_party" / re.sub(r"\W+", "-", module)
+    if dst.exists():
+        return dst
+    info = json.loads(subprocess.check_output([go, "mod", "download", "-json", module], cwd=build_dir))
     shutil.copytree(info["Dir"], dst, copy_function=shutil.copyfile)
     for p in [dst, *dst.rglob("*")]:
         p.chmod(0o755 if p.is_dir() else 0o644)

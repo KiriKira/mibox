@@ -40,6 +40,7 @@ tar -C "$UPSTREAM_DIR" --exclude='.git' -cf - . | tar -C "$BUILD_DIR" -xf -
 echo "==> Applying mi-singbox overlay & patches..."
 python3 "$SCRIPT_DIR/apply_patches.py" "$BUILD_DIR"
 python3 "$SCRIPT_DIR/apply_patches.py" "$BUILD_DIR" >/dev/null # applying them again must be harmless
+python3 "$SCRIPT_DIR/patch_ebpf.py" "$BUILD_DIR" "$GO_BIN"
 
 if [ "${SLIM:-1}" = "1" ]; then
   echo "==> Cutting code this router never runs (SLIM=0 to keep it)..."
@@ -61,6 +62,7 @@ fi
 
 echo "==> Running unit tests..."
 "$GO_BIN" test -tags "$TAGS" ./log/ ./common/trafficcontrol/... ./experimental/trafficstats/...
+"$GO_BIN" test -tags "$TAGS" -run 'Shared' ./protocol/ebpf/ github.com/CHIZI-0618/sing-ebpf/internal/core
 
 LDFLAGS_SHARED="$(cat release/LDFLAGS 2>/dev/null || true)"
 LDFLAGS="-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' ${LDFLAGS_SHARED} -s -w -buildid="
