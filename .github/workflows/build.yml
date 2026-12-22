@@ -80,6 +80,13 @@ jobs:
         env:
           BUILD_HOST: '1'
         run: ./core/build.sh
+      - name: Data-plane tests (LAN / router / WAN namespaces, needs root)
+        run: |
+          (cd core/.build && go test -c -tags with_quic,with_utls,with_clash_api,with_ebpf \
+            -ldflags=-checklinkname=0 -o /tmp/dataplane.test ./cmd/mi-singbox)
+          uname -r
+          sudo env MIBOX_DATAPLANE_TEST=ipv6 MIBOX_CORE="$PWD/core/dist/sing-box-linux-amd64" \
+            /tmp/dataplane.test -test.v -test.run TestDataPlane
       - name: Verify binaries & eBPF tags
         run: |
           file ./core/dist/sing-box-linux-arm64

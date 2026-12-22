@@ -1,0 +1,309 @@
+diff --git a/protocol/ebpf/shared_rewrite.go b/protocol/ebpf/shared_rewrite.go
+--- a/protocol/ebpf/shared_rewrite.go
++++ b/protocol/ebpf/shared_rewrite.go
+@@ -16,10 +16,13 @@ import (
+ )
+ 
+ const (
+-	sharedFlowMaxIdle              = 5 * time.Minute
+-	sharedFlowPressureMaxIdle      = 15 * time.Second
++	sharedFlowMaxIdle = 5 * time.Minute
++	// Only flows userspace never claimed are swept, and it claims one with its
++	// first packet or not at all.
++	sharedFlowPressureMaxIdle      = 5 * time.Second
+ 	sharedFlowPressureEnterPercent = 70
+ 	sharedFlowPressureExitPercent  = 50
++	sharedFlowSweepClaims          = 1024
+ 	sharedFlowPressureExitRounds   = 3
+ 	sharedFlowFallbackScanBudget   = 1024
+ 	sharedFlowReleaseFlushBudget   = 4096
+@@ -51,7 +54,7 @@ func newSharedRewrite(inbound *Inbound, options option.EBPFSharedOptions) *share
+ 	}
+ 	mapCapacity := effectiveSharedPacketRewriteMapCapacity(
+ 		defaultMapCapacity,
+-		len(inbound.sharedBypassRules.ruleSets) > 0 ||
++		inbound.enableUDP || len(inbound.sharedBypassRules.ruleSets) > 0 ||
+ 			len(options.IncludeSourceCIDR) > 0 || len(options.ExcludeSourceCIDR) > 0 ||
+ 			len(options.IncludeMACAddress) > 0 || len(options.ExcludeMACAddress) > 0,
+ 	)
+diff --git a/protocol/ebpf/shared_rewrite_connection.go b/protocol/ebpf/shared_rewrite_connection.go
+--- a/protocol/ebpf/shared_rewrite_connection.go
++++ b/protocol/ebpf/shared_rewrite_connection.go
+@@ -223,7 +223,7 @@ func (w *sharedPacketWriter) reserveReplyBinding(destination netip.AddrPort) (sh
+ 		template, loaded = w.clientState.replyTemplate(destination, false)
+ 	}
+ 	if !loaded {
+-		return sharedUDPRedirectBinding{}, E.New("shared-network UDP reply alias limit reached or base flow unavailable")
++		return sharedUDPRedirectBinding{}, E.New("shared-network UDP base flow unavailable")
+ 	}
+ 	backend := w.sharedRewrite.sharedBackendInstance()
+ 	if backend == nil {
+diff --git a/protocol/ebpf/shared_rewrite_maintenance.go b/protocol/ebpf/shared_rewrite_maintenance.go
+--- a/protocol/ebpf/shared_rewrite_maintenance.go
++++ b/protocol/ebpf/shared_rewrite_maintenance.go
+@@ -44,7 +44,9 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
+ 	defer tcTicker.Stop()
+ 	// Independent jobs share scheduling semantics, never one another's state.
+ 	tcJob := newMaintenanceJob(dataPlaneMaintenanceSchedule)
+-	flowJob := newMaintenanceJob(dataPlaneMaintenanceSchedule)
++	flowSchedule := dataPlaneMaintenanceSchedule
++	flowSchedule.Cooldown = flowSchedule.Pressure // a burst fills the map within seconds
++	flowJob := newMaintenanceJob(flowSchedule)
+ 	defer func() {
+ 		tcJob.Stop()
+ 		flowJob.Stop()
+@@ -84,6 +86,7 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
+ 	var belowExitRounds uint32
+ 	var lastReservationFailures uint64
+ 	scanInProgress := false
++	var sweptClaims uint64
+ 	for {
+ 		backend := s.sharedBackendInstance()
+ 		var flowWake <-chan struct{}
+@@ -106,6 +109,11 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
+ 				scanInProgress,
+ 				backend.KnownFlowUsage(),
+ 			)
++			// Unclaimed kernel entries show up in no usage known here, and the
++			// watchdog is too slow for a burst of new flows.
++			if backend.ClaimedFlows()-sweptClaims >= sharedFlowSweepClaims {
++				sweepRequested = true
++			}
+ 			if !sweepRequested {
+ 				continue
+ 			}
+@@ -151,6 +159,7 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
+ 			scanInProgress = false
+ 			continue
+ 		}
++		sweptClaims = backend.ClaimedFlows()
+ 		reservationPressure := false
+ 		reservationFailures, failureErr := backend.TokenReservationFailures()
+ 		if failureErr != nil {
+@@ -163,6 +172,7 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
+ 		if pressure || reservationPressure {
+ 			maxIdle = sharedFlowPressureMaxIdle
+ 		}
++		entered, exited := false, false
+ 		result, err := backend.SweepOrphanedFlows(maxIdle, sharedFlowFallbackScanBudget)
+ 		if err != nil {
+ 			if reservationPressure {
+@@ -175,7 +185,6 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
+ 				flowJob.Finish(time.Now(), false, pressure, nil)
+ 				continue
+ 			}
+-			entered, exited := false, false
+ 			pressure, belowExitRounds, entered, exited = updateSharedFlowPressure(
+ 				pressure,
+ 				belowExitRounds,
+@@ -198,7 +207,8 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
+ 				}))
+ 			}
+ 		}
+-		flowJob.Finish(time.Now(), result.Complete, pressure, err)
++		// On entering pressure, go on at once with its shorter idle time.
++		flowJob.Finish(time.Now(), result.Complete && !entered, pressure, err)
+ 	}
+ }
+ 
+diff --git a/protocol/ebpf/shared_rewrite_udp_state.go b/protocol/ebpf/shared_rewrite_udp_state.go
+--- a/protocol/ebpf/shared_rewrite_udp_state.go
++++ b/protocol/ebpf/shared_rewrite_udp_state.go
+@@ -3,8 +3,10 @@
+ package ebpf
+ 
+ import (
++	"cmp"
+ 	"net"
+ 	"net/netip"
++	"slices"
+ 	"sync"
+ 	"sync/atomic"
+ 
+@@ -33,6 +35,8 @@ type sharedUDPClientState struct {
+ 	originals            map[netip.Addr]sharedUDPOriginalDestination
+ 	replyAliasCount      uint16
+ 	natOwned             bool
++	// useClock orders the bindings by their last packet, see touch.
++	useClock atomic.Uint64
+ }
+ 
+ type sharedUDPRedirectBinding struct {
+@@ -42,6 +46,7 @@ type sharedUDPRedirectBinding struct {
+ 	reference  sharedUDPRedirectReference
+ 	sharedFlow *ECommon.SharedPacketRewriteFlowHandle
+ 	replyAlias bool
++	lastUse    *atomic.Uint64
+ }
+ 
+ type sharedUDPRedirectReference struct {
+@@ -60,7 +65,29 @@ type sharedUDPOriginalDestination struct {
+ 	replyAlias bool
+ }
+ 
+-const sharedUDPReplyAliasLimit = 64
++const (
++	// Every destination of a session holds an entry in the kernel's flow maps,
++	// which all clients share. A BitTorrent or DHT node talks to thousands of
++	// peers from one port, and the janitor may not reclaim an entry that is
++	// still referenced, so one session could fill the maps and leave no room
++	// for anyone's new connections. Past the limit a session gives up the
++	// destinations it has not used for the longest time. That loses nothing: the
++	// next packet to or from such a peer reserves an entry again.
++	sharedUDPDestinationLimit = 1024
++	// Reply aliases are created by whoever answers, not by the client. They
++	// only ever displace each other.
++	sharedUDPReplyAliasLimit = 64
++	// Evicting a batch at a time spreads the cost of finding the oldest ones.
++	sharedUDPEvictionDivisor = 8
++)
++
++// touch marks a binding as the most recently used one of its session. A session
++// that keeps using one destination only reads.
++func (s *sharedUDPClientState) touch(lastUse *atomic.Uint64) {
++	if lastUse != nil && lastUse.Load() != s.useClock.Load() {
++		lastUse.Store(s.useClock.Add(1))
++	}
++}
+ 
+ // count samples shards independently, like the local/TC client table.
+ func (t *sharedUDPClientTable) count() int {
+@@ -111,6 +138,7 @@ func (t *sharedUDPClientTable) claimNATState(key udpSessionKey) *sharedUDPClient
+ 			replyAliasCount:      state.replyAliasCount,
+ 		}
+ 		newState.connectedBinding.Store(state.connectedBinding.Load())
++		newState.useClock.Store(state.useClock.Load())
+ 		state.bindings = make(map[netip.AddrPort]sharedUDPRedirectBinding)
+ 		state.originals = make(map[netip.Addr]sharedUDPOriginalDestination)
+ 		state.replyAliasCount = 0
+@@ -158,6 +186,9 @@ func (t *sharedUDPClientTable) cachedPacketState(
+ 	bindingReady := bindingLoaded &&
+ 		binding.address == redirectAddress &&
+ 		binding.connected == original.original.ConnectedUDP
++	if bindingLoaded {
++		clientState.touch(binding.lastUse)
++	}
+ 	clientState.access.RUnlock()
+ 	return clientReference.key, original, bindingReady, true
+ }
+@@ -299,8 +330,11 @@ func (t *sharedUDPClientTable) setClientBinding(
+ 		current.replyAlias == original.replyAlias {
+ 		return nil, false
+ 	}
+-	if original.replyAlias && (!loaded || !current.replyAlias) && clientState.replyAliasCount >= sharedUDPReplyAliasLimit {
+-		return nil, false
++	t.redirectAccess.Lock()
++	defer t.redirectAccess.Unlock()
++	var released []sharedUDPRedirectRelease
++	if !connected && (!loaded || current.connected || current.replyAlias != original.replyAlias) {
++		released = t.evictLeastUsedLocked(key, clientState, destination, original.replyAlias)
+ 	}
+ 	clientState.originals[redirectAddress] = original
+ 	if len(original.original.SourceMAC) != 0 {
+@@ -313,7 +347,9 @@ func (t *sharedUDPClientTable) setClientBinding(
+ 		reference:  reference,
+ 		sharedFlow: original.sharedFlow,
+ 		replyAlias: original.replyAlias,
++		lastUse:    new(atomic.Uint64),
+ 	}
++	binding.lastUse.Store(clientState.useClock.Add(1))
+ 	clientState.bindings[destination] = binding
+ 	if original.replyAlias && (!loaded || !current.replyAlias) {
+ 		clientState.replyAliasCount++
+@@ -329,8 +365,6 @@ func (t *sharedUDPClientTable) setClientBinding(
+ 		oldAddressUnused = clientState.deleteUnusedOriginalLocked(current.address)
+ 	}
+ 
+-	t.redirectAccess.Lock()
+-	defer t.redirectAccess.Unlock()
+ 	if t.redirectSessions == nil {
+ 		t.redirectSessions = make(map[sharedUDPRedirectReference]sharedUDPClientReference)
+ 	}
+@@ -345,12 +379,64 @@ func (t *sharedUDPClientTable) setClientBinding(
+ 		t.retainRedirectLocked(reference)
+ 	}
+ 	if loaded && !current.connected && t.releaseRedirectLocked(current.reference) {
+-		return []sharedUDPRedirectRelease{{
++		released = append(released, sharedUDPRedirectRelease{
+ 			reference:  current.reference,
+ 			sharedFlow: current.sharedFlow,
+-		}}, true
++		})
++	}
++	return released, true
++}
++
++// evictLeastUsedLocked makes room for one more binding of the given kind. keep
++// is the destination being bound. The caller holds the client's lock and
++// redirectAccess, and must release the returned flows.
++func (t *sharedUDPClientTable) evictLeastUsedLocked(
++	key udpSessionKey,
++	clientState *sharedUDPClientState,
++	keep netip.AddrPort,
++	replyAlias bool,
++) []sharedUDPRedirectRelease {
++	limit, count := sharedUDPDestinationLimit, len(clientState.bindings)-int(clientState.replyAliasCount)
++	if replyAlias {
++		limit, count = sharedUDPReplyAliasLimit, int(clientState.replyAliasCount)
+ 	}
+-	return nil, true
++	if count < limit {
++		return nil
++	}
++	type candidate struct {
++		destination netip.AddrPort
++		lastUse     uint64
++	}
++	candidates := make([]candidate, 0, count)
++	for destination, binding := range clientState.bindings {
++		if binding.replyAlias == replyAlias && !binding.connected && destination != keep {
++			candidates = append(candidates, candidate{destination, binding.lastUse.Load()})
++		}
++	}
++	slices.SortFunc(candidates, func(a, b candidate) int { return cmp.Compare(a.lastUse, b.lastUse) })
++	candidates = candidates[:min(len(candidates), limit/sharedUDPEvictionDivisor)]
++	released := make([]sharedUDPRedirectRelease, 0, len(candidates)+1)
++	for _, evicted := range candidates {
++		binding := clientState.bindings[evicted.destination]
++		delete(clientState.bindings, evicted.destination)
++		if replyAlias {
++			clientState.replyAliasCount--
++		}
++		// A kernel-reserved address belongs to one destination of one client.
++		if clientState.originals[binding.address].original.Destination == evicted.destination {
++			delete(clientState.originals, binding.address)
++			if current := t.redirectSessions[binding.reference]; current.key == key && current.state == clientState {
++				delete(t.redirectSessions, binding.reference)
++			}
++		}
++		if t.releaseRedirectLocked(binding.reference) {
++			released = append(released, sharedUDPRedirectRelease{
++				reference:  binding.reference,
++				sharedFlow: binding.sharedFlow,
++			})
++		}
++	}
++	return released
+ }
+ 
+ func (s *sharedUDPClientState) deleteUnusedOriginalLocked(address netip.Addr) bool {
+@@ -440,6 +526,9 @@ func (s *sharedUDPClientState) redirectBinding(destination netip.AddrPort) (shar
+ 		destination = s.connectedDestination
+ 	}
+ 	binding, loaded := s.bindings[destination]
++	if loaded {
++		s.touch(binding.lastUse)
++	}
+ 	s.access.RUnlock()
+ 	return binding, loaded
+ }
+@@ -447,9 +536,6 @@ func (s *sharedUDPClientState) redirectBinding(destination netip.AddrPort) (shar
+ func (s *sharedUDPClientState) replyTemplate(destination netip.AddrPort, shared bool) (sharedUDPRedirectBinding, bool) {
+ 	s.access.RLock()
+ 	defer s.access.RUnlock()
+-	if s.replyAliasCount >= sharedUDPReplyAliasLimit {
+-		return sharedUDPRedirectBinding{}, false
+-	}
+ 	for _, binding := range s.bindings {
+ 		if binding.address.Is4() == destination.Addr().Is4() && (!shared || binding.sharedFlow != nil) {
+ 			return binding, true

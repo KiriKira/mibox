@@ -1,0 +1,336 @@
+diff --git a/api.go b/api.go
+--- a/api.go
++++ b/api.go
+@@ -592,6 +592,9 @@ func (b *SharedPacketRewriteBackend) MapCapacity() SharedPacketRewriteMapCapacit
+ func (b *SharedPacketRewriteBackend) KnownFlowUsage() MapUsage {
+ 	return core.UnwrapSharedPacketRewriteBackend(b).KnownFlowUsage()
+ }
++func (b *SharedPacketRewriteBackend) ClaimedFlows() uint64 {
++	return core.UnwrapSharedPacketRewriteBackend(b).ClaimedFlows()
++}
+ func (b *SharedPacketRewriteBackend) RequestMaintenance() {
+ 	core.UnwrapSharedPacketRewriteBackend(b).RequestMaintenance()
+ }
+diff --git a/internal/core/shared_network_abi.go b/internal/core/shared_network_abi.go
+--- a/internal/core/shared_network_abi.go
++++ b/internal/core/shared_network_abi.go
+@@ -47,8 +47,15 @@ type sharedPacketRewriteControl struct {
+ 	Reserved2           [2]byte
+ 	TokenIPv6Prefix     [16]byte
+ 	UDPTimeoutSeconds   uint32
++	DirectPeerAfterNS   uint64
+ }
+ 
++// sharedNetworkDirectPeerDelay is how long after Enable the egress program
++// starts to remember directly connected UDP peers: long enough for the late
++// answers to what a restart let through, short enough for a peer that really
++// is connected directly to still be there.
++const sharedNetworkDirectPeerDelay = 3 * time.Second
++
+ func sharedNetworkUDPTimeoutSeconds(timeout time.Duration) (uint32, error) {
+ 	if timeout < minEBPFUDPTimeout {
+ 		return 0, E.New("invalid shared packet-rewrite UDP timeout: ", timeout)
+diff --git a/internal/core/shared_network_backend.go b/internal/core/shared_network_backend.go
+--- a/internal/core/shared_network_backend.go
++++ b/internal/core/shared_network_backend.go
+@@ -51,6 +51,7 @@ type SharedPacketRewriteBackend struct {
+ 	flowAccess          sync.Mutex
+ 	replyTokenSequence  atomic.Uint64
+ 	flowReferences      map[SharedPacketRewriteFlowHandle]uint32
++	flowClaims          uint64
+ 	flowReleases        map[SharedPacketRewriteFlowHandle]sharedTCPFlowRelease
+ 	flowReleaseDeadline time.Time
+ 	flowWake            chan struct{}
+@@ -377,10 +378,13 @@ func (b *SharedPacketRewriteBackend) Enable() error {
+ 	if err := b.requireUsableLocked(); err != nil {
+ 		return err
+ 	}
+-	previous := b.control.Enabled
++	previous := b.control
++	if b.control.Enabled == 0 {
++		b.control.DirectPeerAfterNS = monotonicNowNS() + uint64(sharedNetworkDirectPeerDelay)
++	}
+ 	b.control.Enabled = 1
+ 	if err := b.updateControl(); err != nil {
+-		b.control.Enabled = previous
++		b.control = previous
+ 		return err
+ 	}
+ 	return nil
+@@ -492,6 +496,18 @@ func (b *SharedPacketRewriteBackend) KnownFlowUsage() MapUsage {
+ 	}
+ }
+ 
++// ClaimedFlows counts the flows userspace has taken over so far. A burst of
++// them hints at kernel entries that nobody will claim: when userspace cannot
++// keep up, the packet that announces a new UDP flow is dropped at the socket.
++func (b *SharedPacketRewriteBackend) ClaimedFlows() uint64 {
++	if b == nil {
++		return 0
++	}
++	b.flowAccess.Lock()
++	defer b.flowAccess.Unlock()
++	return b.flowClaims
++}
++
+ // RequestMaintenance wakes the shared flow janitor without introducing a
+ // polling interval. It is used to continue bounded scans after a partial map
+ // traversal.
+diff --git a/internal/core/shared_network_flow.go b/internal/core/shared_network_flow.go
+--- a/internal/core/shared_network_flow.go
++++ b/internal/core/shared_network_flow.go
+@@ -391,6 +391,7 @@ func (b *SharedPacketRewriteBackend) retainFlowLocked(flow SharedPacketRewriteFl
+ 		b.flowReferences = make(map[SharedPacketRewriteFlowHandle]uint32)
+ 	}
+ 	b.flowReferences[flow]++
++	b.flowClaims++
+ 	b.signalFlowWake()
+ }
+ 
+@@ -485,14 +486,12 @@ func (b *SharedPacketRewriteBackend) SweepOrphanedFlows(
+ 	}
+ 	nowNS := uint64(now.Sec)*uint64(time.Second) + uint64(now.Nsec)
+ 	maxIdleNS := uint64(maxIdle)
+-	if nowNS <= maxIdleNS {
+-		return SharedPacketRewriteSweepResult{
+-			Usage:      MapUsage{Capacity: b.mapCapacity.Proxy},
+-			Complete:   true,
+-			UsageKnown: true,
+-		}, nil
++	// The clock starts at boot. Until it reaches maxIdle nothing is stale, but
++	// the usage still has to be measured, or pressure goes unnoticed.
++	staleBefore := uint64(0)
++	if nowNS > maxIdleNS {
++		staleBefore = nowNS - maxIdleNS
+ 	}
+-	staleBefore := nowNS - maxIdleNS
+ 
+ 	b.access.RLock()
+ 	defer b.access.RUnlock()
+@@ -651,13 +650,14 @@ func deleteMapIfExists(mapFD int, key unsafe.Pointer) error {
+ // sharedNetworkStatCount mirrors native/shared_network.h's SB_SHARED_STAT_COUNT.
+ // The indices below are the ABI contract with the generated shared-network
+ // object; keep them in lockstep with the native definitions.
+-const sharedNetworkStatCount = 4
++const sharedNetworkStatCount = 5
+ 
+ const (
+ 	sharedNetworkStatTokenReservationFailure uint32 = 0
+ 	sharedNetworkStatRewriteFailure          uint32 = 1
+ 	sharedNetworkStatIngressFragmentPass     uint32 = 2
+ 	sharedNetworkStatEgressFragmentPass      uint32 = 3
++	sharedNetworkStatLoopbackDrop            uint32 = 4
+ )
+ 
+ func (b *SharedPacketRewriteBackend) TokenReservationFailures() (uint64, error) {
+diff --git a/internal/core/shared_network_policy_runtime.go b/internal/core/shared_network_policy_runtime.go
+--- a/internal/core/shared_network_policy_runtime.go
++++ b/internal/core/shared_network_policy_runtime.go
+@@ -269,7 +269,8 @@ func (b *SharedPacketRewriteBackend) updatePolicyFlagsLocked() error {
+ 		BypassFlowCache:  bypassFlowCacheFlag != 0,
+ 	}
+ 	policyFlags := vector.sharedFlags() & sharedNetworkPolicyFlags
+-	if sharedNetworkBypassFlowCacheRequired(policyFlags) {
++	// The egress program also remembers directly connected UDP peers there.
++	if sharedNetworkBypassFlowCacheRequired(policyFlags) || b.control.Flags&sharedPacketRewriteFlagUDP != 0 {
+ 		policyFlags |= sharedPacketRewriteFlagBypassFlowCache
+ 	}
+ 	b.control.Flags |= policyFlags
+diff --git a/internal/core/shared_network_test.go b/internal/core/shared_network_test.go
+--- a/internal/core/shared_network_test.go
++++ b/internal/core/shared_network_test.go
+@@ -57,7 +57,7 @@ func TestSharedNetworkCloseClearsFlowBookkeeping(t *testing.T) {
+ }
+ 
+ func TestSharedNetworkABI(t *testing.T) {
+-	if size := unsafe.Sizeof(sharedPacketRewriteControl{}); size != 40 {
++	if size := unsafe.Sizeof(sharedPacketRewriteControl{}); size != 48 {
+ 		t.Fatalf("unexpected shared-network control size: %d", size)
+ 	}
+ 	if size := unsafe.Sizeof(sharedNetworkListenerKey{}); size != 40 {
+diff --git a/native/shared_network.bpf.c b/native/shared_network.bpf.c
+--- a/native/shared_network.bpf.c
++++ b/native/shared_network.bpf.c
+@@ -156,6 +156,15 @@ NOINLINE int ingress_ipv4(
+     void *data_end = (void *)(long)skb->data_end;
+     struct ipv4_header *ip = data + l3_offset;
+     if ((void *)(ip + 1) > data_end || ip->version != 4U || ip->ihl < 5U) return shared_ingress_pass();
++    // The attachment turns on route_localnet for the token range, which also
++    // switches off the kernel's own refusal of loopback addresses that arrive
++    // from the network. Refuse them here instead, before anything can pass a
++    // packet on. IPv6 has no such switch: the kernel always refuses ::1.
++    if (*(const __u8 *)&ip->destination == IPV4_LOOPBACK_NET ||
++        *(const __u8 *)&ip->source == IPV4_LOOPBACK_NET) {
++        record_shared_stat(SB_SHARED_STAT_LOOPBACK_DROP);
++        return TC_ACT_SHOT;
++    }
+     if (!selected_protocol(ip->protocol, control)) return shared_ingress_pass();
+     __u16 fragment = network_order16(ip->fragment_offset);
+     if ((fragment & (IPV4_FRAGMENT_OFFSET_MASK | IPV4_FRAGMENT_MORE)) != 0U) {
+@@ -223,6 +232,13 @@ NOINLINE int ingress_ipv4(
+                 }
+                 return shared_ingress_pass();
+             }
++            // Without a flow this is not a segment of an intercepted
++            // connection: it answers one that came in to the client, or
++            // belongs to one opened before the program was attached.
++            if (protocol == IPPROTO_TCP_VALUE && !initial_syn) {
++                cache_bypass(scratch, protocol, 0U);
++                return shared_ingress_pass();
++            }
+         }
+     }
+ 
+@@ -245,6 +261,52 @@ NOINLINE int ingress_ipv4(
+         protocol);
+ }
+ 
++// A packet that is routed to a client without passing the proxy proves that its
++// sender talks to the client directly: through a port forward, or straight over
++// IPv6. The client has to answer the same way, or the peer gets replies from an
++// address it never contacted. For TCP the SYN flag tells an answer from a new
++// connection. For UDP nothing in the answer does, so remember the peer here.
++// Conntrack knows too, but bpf_skb_ct_lookup needs BTF for the nf_conntrack
++// module, which router kernels tend to leave out.
++//
++// Not right after the start: while a restart leaves the program detached, a
++// proxied flow passes unproxied for a moment and its server may still answer
++// that. Remembering the server then would keep the flow off the proxy for good.
++//
++// The caller fills scratch->original with the flow as the client sees it.
++NOINLINE void remember_direct_peer(
++    struct __sk_buff *skb,
++    struct sb_shared_scratch *scratch,
++    const struct sb_shared_control *control,
++    __u32 transport) {
++    if (ktime_get_ns() < control->direct_peer_after_ns) return;
++    __be16 ports[2];
++    if (skb_load_bytes(skb, transport, ports, sizeof(ports)) != 0) return;
++    scratch->original.ifindex = skb->ifindex;
++    scratch->original.protocol = IPPROTO_UDP_VALUE;
++    scratch->original.client_port = network_order16(ports[1]);
++    scratch->original.original_port = network_order16(ports[0]);
++    if (load_cached_bypass(scratch, control, IPPROTO_UDP_VALUE, false, 0U)) return;
++    // The client may have reached the same peer through the proxy before. That
++    // flow would win over the bypass cache on ingress, so it ends here.
++    struct sb_shared_token_value *existing = map_lookup(&shared_flow_by_original, &scratch->original);
++    if (existing != 0) {
++        __builtin_memcpy(&scratch->token, existing, sizeof(scratch->token));
++        fill_listener(scratch, control);
++        map_delete(&shared_flow_by_original, &scratch->original);
++        delete_token_generation(scratch);
++    }
++    cache_bypass(scratch, IPPROTO_UDP_VALUE, 0U);
++}
++
++// Only packets routed from another interface qualify. The router's own have no
++// ingress interface.
++INLINE bool routed_to_client(const struct __sk_buff *skb, const struct sb_shared_control *control) {
++    __u32 required = SB_SHARED_FLAG_UDP | SB_SHARED_FLAG_BYPASS_FLOW_CACHE;
++    return (control->flags & required) == required &&
++        skb->ingress_ifindex != 0U && skb->ingress_ifindex != skb->ifindex;
++}
++
+ NOINLINE int egress_ipv4(
+     struct __sk_buff *skb,
+     __u32 l3_offset,
+@@ -253,7 +315,20 @@ NOINLINE int egress_ipv4(
+     void *data_end = (void *)(long)skb->data_end;
+     struct ipv4_header *ip = data + l3_offset;
+     if ((void *)(ip + 1) > data_end || ip->version != 4U || ip->ihl < 5U) return shared_egress_pass();
+-    if (!ipv4_token_address(ip->source, control)) return shared_egress_pass();
++    if (!ipv4_token_address(ip->source, control)) {
++        if (ip->protocol != IPPROTO_UDP_VALUE || !routed_to_client(skb, control)) return shared_egress_pass();
++        // Only the first fragment carries ports, and it is enough.
++        if ((network_order16(ip->fragment_offset) & IPV4_FRAGMENT_OFFSET_MASK) != 0U) return shared_egress_pass();
++        __u32 key = 0U;
++        struct sb_shared_scratch *peer = map_lookup(&shared_scratch, &key);
++        if (peer == 0) return shared_egress_pass();
++        __builtin_memset(&peer->original, 0, sizeof(peer->original));
++        peer->original.family = AF_INET_VALUE;
++        __builtin_memcpy(peer->original.client_addr, &ip->destination, 4U);
++        __builtin_memcpy(peer->original.original_addr, &ip->source, 4U);
++        remember_direct_peer(skb, peer, control, l3_offset + (__u32)ip->ihl * 4U);
++        return shared_egress_pass();
++    }
+     if (!selected_protocol(ip->protocol, control)) return TC_ACT_SHOT;
+     __u16 fragment = network_order16(ip->fragment_offset);
+     if ((fragment & (IPV4_FRAGMENT_OFFSET_MASK | IPV4_FRAGMENT_MORE)) != 0U) {
+@@ -440,6 +515,13 @@ NOINLINE int ingress_ipv6(
+                 }
+                 return shared_ingress_pass();
+             }
++            // Without a flow this is not a segment of an intercepted
++            // connection: it answers one that came in to the client, or
++            // belongs to one opened before the program was attached.
++            if (protocol == IPPROTO_TCP_VALUE && !initial_syn) {
++                cache_bypass(scratch, protocol, 0U);
++                return shared_ingress_pass();
++            }
+         }
+     }
+ 
+@@ -472,7 +554,20 @@ NOINLINE int egress_ipv6(
+     void *data_end = (void *)(long)skb->data_end;
+     struct ipv6_header *ip = data + l3_offset;
+     if ((void *)(ip + 1) > data_end || (network_order32(ip->version_flow) >> 28U) != 6U) return shared_egress_pass();
+-    if (!ipv6_token_address(ip->source, control)) return shared_egress_pass();
++    if (!ipv6_token_address(ip->source, control)) {
++        // Extension headers in front of UDP do not occur in practice. Such a
++        // packet is delivered like any other, only its sender is not learned.
++        if (ip->next_header != IPPROTO_UDP_VALUE || !routed_to_client(skb, control)) return shared_egress_pass();
++        __u32 key = 0U;
++        struct sb_shared_scratch *peer = map_lookup(&shared_scratch, &key);
++        if (peer == 0) return shared_egress_pass();
++        __builtin_memset(&peer->original, 0, sizeof(peer->original));
++        peer->original.family = AF_INET6_VALUE;
++        copy_address(peer->original.client_addr, ip->destination);
++        copy_address(peer->original.original_addr, ip->source);
++        remember_direct_peer(skb, peer, control, l3_offset + sizeof(*ip));
++        return shared_egress_pass();
++    }
+     __u8 protocol = 0U;
+     __u64 transport_result = ipv6_transport_offset(
+         data,
+diff --git a/native/shared_network.h b/native/shared_network.h
+--- a/native/shared_network.h
++++ b/native/shared_network.h
+@@ -16,7 +16,8 @@
+ #define SB_SHARED_STAT_REWRITE_FAILURE 1U
+ #define SB_SHARED_STAT_INGRESS_FRAGMENT_PASS 2U
+ #define SB_SHARED_STAT_EGRESS_FRAGMENT_PASS 3U
+-#define SB_SHARED_STAT_COUNT 4U
++#define SB_SHARED_STAT_LOOPBACK_DROP 4U
++#define SB_SHARED_STAT_COUNT 5U
+ 
+ #define SB_SHARED_FLAG_IPV4 (1U << 0)
+ 
+@@ -53,6 +54,8 @@ struct sb_shared_control {
+     __u8 reserved2[2];
+     __u8 token_ipv6_prefix[16];
+     __u32 udp_timeout_seconds;
++    // Monotonic time from which egress remembers directly connected UDP peers.
++    __u64 direct_peer_after_ns;
+ };
+ 
+ struct sb_shared_original_key {
+@@ -116,7 +119,7 @@ struct sb_shared_scratch {
+     struct sb_shared_mac_key source_mac;
+ };
+ 
+-_Static_assert(sizeof(struct sb_shared_control) == 40U, "shared control ABI");
++_Static_assert(sizeof(struct sb_shared_control) == 48U, "shared control ABI");
+ _Static_assert(sizeof(struct sb_shared_original_key) == 44U, "shared original key ABI");
+ _Static_assert(sizeof(struct sb_shared_listener_key) == 40U, "shared listener key ABI");
+ _Static_assert(sizeof(struct sb_shared_original_value) == 40U, "shared original value ABI");
+diff --git a/native/shared_network_packet.h b/native/shared_network_packet.h
+--- a/native/shared_network_packet.h
++++ b/native/shared_network_packet.h
+@@ -18,6 +18,7 @@
+ #define IPV4_FRAGMENT_MORE 0x2000U
+ #define IPV6_FRAGMENT_OFFSET_MASK 0xfff8U
+ #define IPV6_FRAGMENT_MORE 0x0001U
++#define IPV4_LOOPBACK_NET 127U
+ #define TCP_FLAG_SYN 0x0002U
+ #define TCP_FLAG_ACK 0x0010U
+ 
