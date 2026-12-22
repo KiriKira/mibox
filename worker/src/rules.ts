@@ -52,11 +52,11 @@ export function classifyDomainPattern(raw: string): {
   return { kind: 'domain', value: s };
 }
 
-function isIPv4(s: string): boolean {
+export function isIPv4(s: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(s);
 }
 
-function isIPv6(s: string): boolean {
+export function isIPv6(s: string): boolean {
   return s.includes(':') && /^[0-9a-fA-F:]+(\/\d{1,3})?$/.test(s);
 }
 
