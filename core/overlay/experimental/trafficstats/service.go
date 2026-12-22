@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -64,6 +63,12 @@ type DayBucket struct {
 	Nodes   map[string]*NodeRecord   `json:"nodes"`
 	Targets map[string]*TargetRecord `json:"targets"`
 	Clients map[string]*ClientRecord `json:"clients"`
+
+	// rev changes on every write; segment is the gzip member encoded at segmentRev,
+	// kept only for past days (see persist.go).
+	rev        uint64
+	segment    []byte
+	segmentRev uint64
 }
 
 func newDayBucket(date string) *DayBucket {
@@ -102,14 +107,22 @@ type Service struct {
 
 	mu           sync.RWMutex
 	days         map[string]*DayBucket
+	frozenBefore string // records of days before this date are shared with readers: copy on write
+	pastRev      uint64 // changes whenever any day before frozenBefore changes
+	pastViews    map[string]*pastView
 	flushedConns map[uuid.UUID]struct{}
 	dirty        bool
 	lastFlush    time.Time
 	startedAt    time.Time
 
+	flushMu  sync.Mutex
 	updateMu sync.Mutex
 	rulesMu  sync.Mutex
 	nowFunc  func() time.Time
+
+	flows      flowTable
+	leasesPath string
+	buildTags  string
 }
 
 func NewService(
@@ -147,9 +160,12 @@ func NewService(
 		bypassDir:        cfg.BypassDir,
 		configPath:       cfg.ConfigPath,
 		days:             make(map[string]*DayBucket),
+		pastViews:        make(map[string]*pastView),
 		flushedConns:     make(map[uuid.UUID]struct{}),
 		startedAt:        time.Now(),
 		nowFunc:          time.Now,
+		leasesPath:       defaultLeasesPath,
+		buildTags:        readBuildTags(),
 	}
 	s.enabled.Store(cfg.Enabled)
 	if cfg.Enabled {
@@ -199,6 +215,7 @@ func (s *Service) flushLoop(stopCh <-chan struct{}, doneCh chan<- struct{}) {
 		case <-stopCh:
 			return
 		case <-ticker.C:
+			s.dropIdleViews()
 			if err := s.Flush(); err != nil {
 				s.logger.Warn("periodic traffic stats flush failed: ", err)
 			}
@@ -241,10 +258,11 @@ func (s *Service) SetRetentionDays(days int) {
 }
 
 func (s *Service) onConnectionClosed(meta *trafficcontrol.TrackerMetadata) {
-	if meta == nil || !s.enabled.Load() {
+	if meta == nil || meta.OutboundType == C.TypeDNS {
 		return
 	}
-	if meta.OutboundType == C.TypeDNS {
+	s.flows.addClosed(meta)
+	if !s.enabled.Load() {
 		return
 	}
 	since := s.enabledSince.Load()
@@ -345,72 +363,85 @@ func (s *Service) recordLocked(now time.Time, meta *trafficcontrol.TrackerMetada
 		s.days[dateKey] = bucket
 		s.pruneRetentionLocked(now)
 	}
+	bucket.rev++
+	if dateKey < s.frozenBefore {
+		// Closed right before midnight, recorded after a reader already took lock-free
+		// references to that day's records.
+		bucket.detachRecords(meta)
+		s.pastRev++
+	}
+	bucket.record(now.Unix(), meta, up, down)
+	if len(bucket.Targets) > s.maxTargetsPerDay {
+		s.pruneTargetsLocked(bucket)
+	}
+}
 
-	ts := now.Unix()
+func outboundTag(meta *trafficcontrol.TrackerMetadata) string {
+	if meta.Outbound == "" {
+		return meta.OutboundType
+	}
+	return meta.Outbound
+}
+
+// detachRecords replaces the records that meta is about to change with private copies.
+func (b *DayBucket) detachRecords(meta *trafficcontrol.TrackerMetadata) {
+	if n := b.Nodes[outboundTag(meta)]; n != nil {
+		cp := *n
+		b.Nodes[n.Tag] = &cp
+	}
+	target, _ := resolveTarget(meta)
+	key := targetKey(target, isProxiedOutbound(meta.OutboundType))
+	if t := b.Targets[key]; t != nil {
+		cp := *t
+		b.Targets[key] = &cp
+	}
+	if c := b.Clients[resolveClientIP(meta)]; c != nil {
+		cp := *c
+		b.Clients[c.IP] = &cp
+	}
+}
+
+func (b *DayBucket) record(ts int64, meta *trafficcontrol.TrackerMetadata, up, down int64) {
 	proxied := isProxiedOutbound(meta.OutboundType)
+	nodeTag := outboundTag(meta)
+	node := b.Nodes[nodeTag]
+	if node == nil {
+		node = &NodeRecord{Tag: nodeTag, Type: meta.OutboundType, Proxied: proxied}
+		b.Nodes[nodeTag] = node
+	}
+	node.Upload += up
+	node.Download += down
+	node.Connections++
+	node.LastSeen = max(node.LastSeen, ts)
 
-	// 1. Per-Node
-	nodeTag := meta.Outbound
-	if nodeTag == "" {
-		nodeTag = meta.OutboundType
-	}
-	nr := bucket.Nodes[nodeTag]
-	if nr == nil {
-		nr = &NodeRecord{
-			Tag:     nodeTag,
-			Type:    meta.OutboundType,
-			Proxied: proxied,
-		}
-		bucket.Nodes[nodeTag] = nr
-	}
-	nr.Upload += up
-	nr.Download += down
-	nr.Connections++
-	if ts > nr.LastSeen {
-		nr.LastSeen = ts
-	}
-
-	// 2. Per-Target (Domain or IP)
 	if target, isDomain := resolveTarget(meta); target != "" {
-		tk := targetKey(target, proxied)
-		tr := bucket.Targets[tk]
-		if tr == nil {
-			tr = &TargetRecord{
-				Target:   target,
-				IsDomain: isDomain,
-				Proxied:  proxied,
-			}
-			bucket.Targets[tk] = tr
+		key := targetKey(target, proxied)
+		record := b.Targets[key]
+		if record == nil {
+			record = &TargetRecord{Target: target, IsDomain: isDomain, Proxied: proxied}
+			b.Targets[key] = record
 		}
-		tr.Upload += up
-		tr.Download += down
-		tr.Connections++
-		tr.LastNode = nodeTag
-		if ts > tr.LastSeen {
-			tr.LastSeen = ts
-		}
-		if len(bucket.Targets) > s.maxTargetsPerDay {
-			s.pruneTargetsLocked(bucket)
-		}
+		record.Upload += up
+		record.Download += down
+		record.Connections++
+		record.LastNode = nodeTag
+		record.LastSeen = max(record.LastSeen, ts)
 	}
 
-	// 3. Per-Client LAN IP
 	if clientIP := resolveClientIP(meta); clientIP != "" {
-		cr := bucket.Clients[clientIP]
-		if cr == nil {
-			cr = &ClientRecord{IP: clientIP}
-			bucket.Clients[clientIP] = cr
+		client := b.Clients[clientIP]
+		if client == nil {
+			client = &ClientRecord{IP: clientIP}
+			b.Clients[clientIP] = client
 		}
-		cr.Upload += up
-		cr.Download += down
+		client.Upload += up
+		client.Download += down
 		if proxied {
-			cr.ProxiedUpload += up
-			cr.ProxiedDownload += down
+			client.ProxiedUpload += up
+			client.ProxiedDownload += down
 		}
-		cr.Connections++
-		if ts > cr.LastSeen {
-			cr.LastSeen = ts
-		}
+		client.Connections++
+		client.LastSeen = max(client.LastSeen, ts)
 	}
 }
 
@@ -447,6 +478,7 @@ func (s *Service) pruneRetentionLocked(now time.Time) {
 	for k := range s.days {
 		if k < cutoff {
 			delete(s.days, k)
+			s.pastRev++
 		}
 	}
 }
@@ -458,6 +490,7 @@ func (s *Service) Reset(date string) {
 	} else {
 		delete(s.days, date)
 	}
+	s.pastRev++
 	s.dirty = true
 	s.mu.Unlock()
 	if s.path != "" {
@@ -503,6 +536,7 @@ func (s *Service) load() error {
 			s.days[k] = b
 		}
 		s.pruneRetentionLocked(s.nowFunc())
+		s.pastRev++
 	}
 	if data.Enabled != nil {
 		s.enabled.Store(*data.Enabled)
@@ -512,292 +546,4 @@ func (s *Service) load() error {
 	}
 	s.lastFlush = data.UpdatedAt
 	return nil
-}
-
-func (s *Service) Flush() error {
-	if s.path == "" {
-		return nil
-	}
-	s.mu.Lock()
-	if !s.dirty {
-		s.mu.Unlock()
-		return nil
-	}
-	enabledVal := s.enabled.Load()
-	now := s.nowFunc()
-	s.pruneRetentionLocked(now)
-
-	// Deep copy snapshot to serialize outside lock
-	snap := persistedData{
-		Version:   persistSchemaVersion,
-		Enabled:   &enabledVal,
-		UpdatedAt: now,
-		Days:      make(map[string]*DayBucket, len(s.days)),
-	}
-	for dk, b := range s.days {
-		cb := newDayBucket(dk)
-		for k, v := range b.Nodes {
-			cp := *v
-			cb.Nodes[k] = &cp
-		}
-		for k, v := range b.Targets {
-			cp := *v
-			cb.Targets[k] = &cp
-		}
-		for k, v := range b.Clients {
-			cp := *v
-			cb.Clients[k] = &cp
-		}
-		snap.Days[dk] = cb
-	}
-	s.dirty = false
-	s.lastFlush = now
-	s.mu.Unlock()
-
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		s.markDirty()
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".traffic_stats-*.tmp")
-	if err != nil {
-		s.markDirty()
-		return err
-	}
-	tmpPath := tmp.Name()
-	gz := gzip.NewWriter(tmp)
-	encErr := json.NewEncoder(gz).Encode(&snap)
-	closeGzErr := gz.Close()
-	syncErr := tmp.Sync()
-	closeErr := tmp.Close()
-	if encErr != nil || closeGzErr != nil || syncErr != nil || closeErr != nil {
-		_ = os.Remove(tmpPath)
-		s.markDirty()
-		if encErr != nil {
-			return encErr
-		}
-		if closeGzErr != nil {
-			return closeGzErr
-		}
-		if syncErr != nil {
-			return syncErr
-		}
-		return closeErr
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		_ = os.Remove(tmpPath)
-		s.markDirty()
-		return err
-	}
-	return nil
-}
-
-func (s *Service) markDirty() {
-	s.mu.Lock()
-	s.dirty = true
-	s.mu.Unlock()
-}
-
-// Query helpers
-
-func (s *Service) dateCutoff(rangeParam string, now time.Time) string {
-	switch rangeParam {
-	case "today", "1d", "":
-		return now.Format("2006-01-02")
-	case "7d":
-		return now.AddDate(0, 0, -6).Format("2006-01-02")
-	case "30d":
-		return now.AddDate(0, 0, -29).Format("2006-01-02")
-	case "all":
-		return ""
-	default:
-		return now.Format("2006-01-02")
-	}
-}
-
-type aggregatedView struct {
-	nodes   map[string]*NodeRecord
-	targets map[string]*TargetRecord
-	clients map[string]*ClientRecord
-	daily   []DailyPoint
-}
-
-type DailyPoint struct {
-	Date            string `json:"date"`
-	Upload          int64  `json:"upload"`
-	Download        int64  `json:"download"`
-	ProxiedUpload   int64  `json:"proxied_upload"`
-	ProxiedDownload int64  `json:"proxied_download"`
-	DirectUpload    int64  `json:"direct_upload"`
-	DirectDownload  int64  `json:"direct_download"`
-	Connections     int64  `json:"connections"`
-}
-
-func (s *Service) aggregate(rangeParam string) *aggregatedView {
-	now := s.nowFunc()
-	cutoff := s.dateCutoff(rangeParam, now)
-	todayKey := now.Format("2006-01-02")
-
-	view := &aggregatedView{
-		nodes:   make(map[string]*NodeRecord),
-		targets: make(map[string]*TargetRecord),
-		clients: make(map[string]*ClientRecord),
-	}
-	dailyMap := make(map[string]*DailyPoint)
-
-	s.mu.RLock()
-	for dk, b := range s.days {
-		if cutoff != "" && dk < cutoff {
-			continue
-		}
-		dp := dailyMap[dk]
-		if dp == nil {
-			dp = &DailyPoint{Date: dk}
-			dailyMap[dk] = dp
-		}
-		for k, v := range b.Nodes {
-			dp.Upload += v.Upload
-			dp.Download += v.Download
-			dp.Connections += v.Connections
-			if v.Proxied {
-				dp.ProxiedUpload += v.Upload
-				dp.ProxiedDownload += v.Download
-			} else {
-				dp.DirectUpload += v.Upload
-				dp.DirectDownload += v.Download
-			}
-			cur := view.nodes[k]
-			if cur == nil {
-				cp := *v
-				view.nodes[k] = &cp
-			} else {
-				cur.Upload += v.Upload
-				cur.Download += v.Download
-				cur.Connections += v.Connections
-				if v.LastSeen > cur.LastSeen {
-					cur.LastSeen = v.LastSeen
-				}
-			}
-		}
-		for k, v := range b.Targets {
-			cur := view.targets[k]
-			if cur == nil {
-				cp := *v
-				view.targets[k] = &cp
-			} else {
-				cur.Upload += v.Upload
-				cur.Download += v.Download
-				cur.Connections += v.Connections
-				if v.LastSeen >= cur.LastSeen {
-					cur.LastSeen = v.LastSeen
-					cur.LastNode = v.LastNode
-				}
-			}
-		}
-		for k, v := range b.Clients {
-			cur := view.clients[k]
-			if cur == nil {
-				cp := *v
-				view.clients[k] = &cp
-			} else {
-				cur.Upload += v.Upload
-				cur.Download += v.Download
-				cur.ProxiedUpload += v.ProxiedUpload
-				cur.ProxiedDownload += v.ProxiedDownload
-				cur.Connections += v.Connections
-				if v.LastSeen > cur.LastSeen {
-					cur.LastSeen = v.LastSeen
-				}
-			}
-		}
-	}
-	s.mu.RUnlock()
-
-	// Overlay live in-flight connections when enabled
-	if s.enabled.Load() && s.trafficManager != nil {
-		since := s.enabledSince.Load()
-		ts := now.Unix()
-		for _, meta := range s.trafficManager.Connections() {
-			if meta == nil || meta.OutboundType == C.TypeDNS {
-				continue
-			}
-			if since > 0 && meta.CreatedAt.UnixNano() < since {
-				continue
-			}
-			up := meta.Upload.Load()
-			down := meta.Download.Load()
-			if up == 0 && down == 0 {
-				continue
-			}
-			proxied := isProxiedOutbound(meta.OutboundType)
-			dp := dailyMap[todayKey]
-			if dp == nil {
-				dp = &DailyPoint{Date: todayKey}
-				dailyMap[todayKey] = dp
-			}
-			dp.Upload += up
-			dp.Download += down
-			dp.Connections++
-			if proxied {
-				dp.ProxiedUpload += up
-				dp.ProxiedDownload += down
-			} else {
-				dp.DirectUpload += up
-				dp.DirectDownload += down
-			}
-
-			nodeTag := meta.Outbound
-			if nodeTag == "" {
-				nodeTag = meta.OutboundType
-			}
-			nr := view.nodes[nodeTag]
-			if nr == nil {
-				nr = &NodeRecord{Tag: nodeTag, Type: meta.OutboundType, Proxied: proxied}
-				view.nodes[nodeTag] = nr
-			}
-			nr.Upload += up
-			nr.Download += down
-			nr.Connections++
-			nr.LastSeen = ts
-
-			if target, isDomain := resolveTarget(meta); target != "" {
-				tk := targetKey(target, proxied)
-				tr := view.targets[tk]
-				if tr == nil {
-					tr = &TargetRecord{Target: target, IsDomain: isDomain, Proxied: proxied}
-					view.targets[tk] = tr
-				}
-				tr.Upload += up
-				tr.Download += down
-				tr.Connections++
-				tr.LastNode = nodeTag
-				tr.LastSeen = ts
-			}
-
-			if clientIP := resolveClientIP(meta); clientIP != "" {
-				cr := view.clients[clientIP]
-				if cr == nil {
-					cr = &ClientRecord{IP: clientIP}
-					view.clients[clientIP] = cr
-				}
-				cr.Upload += up
-				cr.Download += down
-				if proxied {
-					cr.ProxiedUpload += up
-					cr.ProxiedDownload += down
-				}
-				cr.Connections++
-				cr.LastSeen = ts
-			}
-		}
-	}
-
-	view.daily = make([]DailyPoint, 0, len(dailyMap))
-	for _, dp := range dailyMap {
-		view.daily = append(view.daily, *dp)
-	}
-	sort.Slice(view.daily, func(i, j int) bool {
-		return view.daily[i].Date < view.daily[j].Date
-	})
-	return view
 }

@@ -11,7 +11,9 @@ OVERLAY = ROOT / "overlay"
 
 def replace_once(path: Path, target: str, replacement: str) -> None:
     text = path.read_text(encoding="utf-8")
-    if replacement in text:
+    # "Already applied" only counts when the replacement is not simply a part of the target:
+    # a patch that deletes lines would otherwise be skipped without a word.
+    if replacement and replacement in text and replacement not in target:
         return
     count = text.count(target)
     if count != 1:
@@ -154,6 +156,12 @@ def patch_clashapi_server(build_dir: Path) -> None:
         "\t\t}\n"
         "\t})",
     )
+    # Immutable caching + precompressed assets for the dashboard
+    replace_once(
+        p,
+        'http.StripPrefix("/ui/", http.FileServer(Dir(s.externalUI)))',
+        'http.StripPrefix("/ui/", trafficstats.UIHandler(Dir(s.externalUI)))',
+    )
     # Allow browser visiting http://router:9999/ directly to redirect to /ui/ without 401
     replace_once(
         p,
@@ -166,6 +174,98 @@ def patch_clashapi_server(build_dir: Path) -> None:
         "\t\t\t\tnext.ServeHTTP(w, r)\n"
         "\t\t\t\treturn\n"
         "\t\t\t}",
+    )
+
+
+def patch_clashapi_connections(build_dir: Path) -> None:
+    # The dashboard streams every open connection once a second. Encoding fixed structs
+    # instead of nested map[string]any skips the key sorting and most allocations.
+    p = build_dir / "experimental/clashapi/connections.go"
+    text = p.read_text(encoding="utf-8")
+    start = text.index("\treturn json.Marshal(map[string]any{\n\t\t\"id\": c.ID,")
+    end = text.index("\n}\n", start)
+    text = text[:start] + (
+        "\treturn json.Marshal(connectionJSON{\n"
+        "\t\tID: c.ID,\n"
+        "\t\tMetadata: connectionMetadataJSON{\n"
+        "\t\t\tNetwork:         c.Metadata.Network,\n"
+        "\t\t\tType:            inbound,\n"
+        "\t\t\tSourceIP:        c.Metadata.Source.Addr,\n"
+        "\t\t\tDestinationIP:   c.Metadata.Destination.Addr,\n"
+        "\t\t\tSourcePort:      strconv.Itoa(int(c.Metadata.Source.Port)),\n"
+        "\t\t\tDestinationPort: strconv.Itoa(int(c.Metadata.Destination.Port)),\n"
+        "\t\t\tHost:            domain,\n"
+        "\t\t\tDNSMode:         \"normal\",\n"
+        "\t\t\tProcessPath:     processPath,\n"
+        "\t\t},\n"
+        "\t\tUpload:   c.Upload.Load(),\n"
+        "\t\tDownload: c.Download.Load(),\n"
+        "\t\tStart:    c.CreatedAt,\n"
+        "\t\tChains:   c.Chain,\n"
+        "\t\tRule:     rule,\n"
+        "\t})"
+    ) + text[end:]
+    text = text.replace(
+        "type connectionObject trafficcontrol.TrackerMetadata\n",
+        "type connectionObject trafficcontrol.TrackerMetadata\n\n"
+        "type connectionMetadataJSON struct {\n"
+        "\tNetwork         string     `json:\"network\"`\n"
+        "\tType            string     `json:\"type\"`\n"
+        "\tSourceIP        netip.Addr `json:\"sourceIP\"`\n"
+        "\tDestinationIP   netip.Addr `json:\"destinationIP\"`\n"
+        "\tSourcePort      string     `json:\"sourcePort\"`\n"
+        "\tDestinationPort string     `json:\"destinationPort\"`\n"
+        "\tHost            string     `json:\"host\"`\n"
+        "\tDNSMode         string     `json:\"dnsMode\"`\n"
+        "\tProcessPath     string     `json:\"processPath\"`\n"
+        "}\n\n"
+        "type connectionJSON struct {\n"
+        "\tID          uuid.UUID              `json:\"id\"`\n"
+        "\tMetadata    connectionMetadataJSON `json:\"metadata\"`\n"
+        "\tUpload      int64                  `json:\"upload\"`\n"
+        "\tDownload    int64                  `json:\"download\"`\n"
+        "\tStart       time.Time              `json:\"start\"`\n"
+        "\tChains      []string               `json:\"chains\"`\n"
+        "\tRule        string                 `json:\"rule\"`\n"
+        "\tRulePayload string                 `json:\"rulePayload\"`\n"
+        "}\n",
+        1,
+    ).replace('\t"net/http"\n', '\t"net/http"\n\t"net/netip"\n', 1)
+    p.write_text(text, encoding="utf-8")
+
+
+def patch_log_audience(build_dir: Path) -> None:
+    # With the Clash API enabled, upstream renders every debug/trace entry (rules turned into
+    # strings, per connection and per DNS query) even when nobody is watching the log stream.
+    p = build_dir / "log/observable.go"
+    replace_once(
+        p,
+        "\tobserver          *observable.Observer[Entry]\n",
+        "\tobserver          *observable.Observer[Entry]\n\tsubscriptions     atomic.Int32\n",
+    )
+    replace_once(
+        p,
+        "\treturn f.observer.Subscribe()\n",
+        "\tsubscription, done, err = f.observer.Subscribe()\n"
+        "\tif err == nil {\n"
+        "\t\tf.subscriptions.Add(1)\n"
+        "\t}\n"
+        "\treturn\n",
+    )
+    replace_once(
+        p,
+        "\tf.observer.UnSubscribe(sub)\n",
+        "\tf.subscriptions.Add(-1)\n\tf.observer.UnSubscribe(sub)\n",
+    )
+    replace_once(
+        p,
+        "\tif f.needObservable {\n\t\tf.subscriber.Emit(",
+        "\tif f.subscriptions.Load() > 0 {\n\t\tf.subscriber.Emit(",
+    )
+    replace_once(
+        p,
+        "len(platformWriters) == 0 && !l.needObservable {",
+        "len(platformWriters) == 0 && l.subscriptions.Load() == 0 {",
     )
 
 
@@ -199,6 +299,8 @@ def main() -> None:
     patch_trafficcontrol_manager(build_dir)
     patch_box(build_dir)
     patch_clashapi_server(build_dir)
+    patch_clashapi_connections(build_dir)
+    patch_log_audience(build_dir)
     print("Patches and overlay applied cleanly to", build_dir)
 
 

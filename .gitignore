@@ -20,3 +20,6 @@ worker/.dev.vars
 *.local
 router/etc/env.conf
 .DS_Store
+
+# Python
+__pycache__/

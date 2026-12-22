@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"sort"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,6 +27,8 @@ import (
 
 func (s *Service) StatsRouter() http.Handler {
 	r := chi.NewRouter()
+	r.Get("/dashboard", s.handleDashboard)
+	r.Get("/flows", s.handleFlows)
 	r.Get("/config", s.handleGetConfig)
 	r.Put("/config", s.handlePutConfig)
 	r.Get("/summary", s.handleSummary)
@@ -45,6 +48,7 @@ func (s *Service) SystemRouter(modeGetter func() string, modeListGetter func() [
 	r.Get("/rules", s.handleGetRules)
 	r.Put("/rules", s.handlePutRules)
 	r.Get("/rulesets", s.handleGetRulesets)
+	r.Get("/devices", s.handleDevices)
 	return r
 }
 
@@ -83,179 +87,94 @@ func (s *Service) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	s.handleGetConfig(w, r)
 }
 
-func (s *Service) handleSummary(w http.ResponseWriter, r *http.Request) {
-	rangeParam := r.URL.Query().Get("range")
-	view := s.aggregate(rangeParam)
-
-	var totalUp, totalDown, proxiedUp, proxiedDown, directUp, directDown, totalConns int64
-	for _, n := range view.nodes {
-		totalUp += n.Upload
-		totalDown += n.Download
-		totalConns += n.Connections
-		if n.Proxied {
-			proxiedUp += n.Upload
-			proxiedDown += n.Download
-		} else {
-			directUp += n.Upload
-			directDown += n.Download
-		}
-	}
-	proxiedTargets := 0
-	for _, t := range view.targets {
-		if t.Proxied {
-			proxiedTargets++
-		}
-	}
-
+func (s *Service) summaryOf(rangeParam string, view *aggregatedView) render.M {
+	t := view.totals()
 	var activeConns int
 	if s.trafficManager != nil {
 		activeConns = s.trafficManager.ConnectionsLen()
 	}
-
-	render.JSON(w, r, render.M{
+	return render.M{
 		"enabled":            s.Enabled(),
 		"range":              rangeParam,
-		"upload":             totalUp,
-		"download":           totalDown,
-		"proxied_upload":     proxiedUp,
-		"proxied_download":   proxiedDown,
-		"direct_upload":      directUp,
-		"direct_download":    directDown,
-		"connections":        totalConns,
+		"upload":             t.proxiedUp + t.directUp,
+		"download":           t.proxiedDown + t.directDown,
+		"proxied_upload":     t.proxiedUp,
+		"proxied_download":   t.proxiedDown,
+		"direct_upload":      t.directUp,
+		"direct_download":    t.directDown,
+		"connections":        t.connections,
 		"active_connections": activeConns,
-		"node_count":         len(view.nodes),
-		"target_count":       len(view.targets),
-		"proxied_targets":    proxiedTargets,
-		"client_count":       len(view.clients),
+		"node_count":         countUnion(view.past.nodes, view.current.Nodes),
+		"target_count":       countUnion(view.past.targets, view.current.Targets),
+		"proxied_targets":    view.proxiedTargets(),
+		"client_count":       countUnion(view.past.clients, view.current.Clients),
 		"daily":              view.daily,
+	}
+}
+
+func parseTargetQuery(q url.Values) targetQuery {
+	query := targetQuery{
+		scope:  q.Get("scope"),
+		search: strings.ToLower(strings.TrimSpace(q.Get("q"))),
+		sortBy: q.Get("sort"),
+		limit:  200,
+	}
+	if query.scope == "" {
+		query.scope = "proxied"
+	}
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 && v <= 2000 {
+		query.limit = v
+	}
+	return query
+}
+
+// handleDashboard answers everything the statistics page shows from one aggregation.
+func (s *Service) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	view := s.aggregate(q.Get("range"))
+	total, targets := view.topTargets(parseTargetQuery(q))
+	render.JSON(w, r, render.M{
+		"summary":       s.summaryOf(q.Get("range"), view),
+		"nodes":         view.nodeList("all"),
+		"targets":       targets,
+		"targets_total": total,
+		"clients":       view.clientList(),
 	})
+}
+
+func (s *Service) handleSummary(w http.ResponseWriter, r *http.Request) {
+	rangeParam := r.URL.Query().Get("range")
+	render.JSON(w, r, s.summaryOf(rangeParam, s.aggregate(rangeParam)))
 }
 
 func (s *Service) handleNodes(w http.ResponseWriter, r *http.Request) {
 	rangeParam := r.URL.Query().Get("range")
-	scope := r.URL.Query().Get("scope") // proxied | direct | all
-	view := s.aggregate(rangeParam)
-
-	nodes := make([]*NodeRecord, 0, len(view.nodes))
-	for _, n := range view.nodes {
-		if scope == "proxied" && !n.Proxied {
-			continue
-		}
-		if scope == "direct" && n.Proxied {
-			continue
-		}
-		nodes = append(nodes, n)
-	}
-	sort.Slice(nodes, func(i, j int) bool {
-		ti := nodes[i].Upload + nodes[i].Download
-		tj := nodes[j].Upload + nodes[j].Download
-		if ti != tj {
-			return ti > tj
-		}
-		return nodes[i].Tag < nodes[j].Tag
-	})
 	render.JSON(w, r, render.M{
 		"enabled": s.Enabled(),
 		"range":   rangeParam,
-		"nodes":   nodes,
+		"nodes":   s.aggregate(rangeParam).nodeList(r.URL.Query().Get("scope")),
 	})
 }
 
 func (s *Service) handleTargets(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	rangeParam := q.Get("range")
-	scope := q.Get("scope")
-	if scope == "" {
-		scope = "proxied"
-	}
-	search := strings.ToLower(strings.TrimSpace(q.Get("q")))
-	sortBy := q.Get("sort")
-	limit := 200
-	if ls := q.Get("limit"); ls != "" {
-		if v, err := strconv.Atoi(ls); err == nil && v > 0 && v <= 2000 {
-			limit = v
-		}
-	}
-
-	view := s.aggregate(rangeParam)
-	targets := make([]*TargetRecord, 0, len(view.targets))
-	for _, t := range view.targets {
-		if scope == "proxied" && !t.Proxied {
-			continue
-		}
-		if scope == "direct" && t.Proxied {
-			continue
-		}
-		if search != "" &&
-			!strings.Contains(strings.ToLower(t.Target), search) &&
-			!strings.Contains(strings.ToLower(t.LastNode), search) {
-			continue
-		}
-		targets = append(targets, t)
-	}
-
-	sort.Slice(targets, func(i, j int) bool {
-		a, b := targets[i], targets[j]
-		switch sortBy {
-		case "up":
-			if a.Upload != b.Upload {
-				return a.Upload > b.Upload
-			}
-		case "down":
-			if a.Download != b.Download {
-				return a.Download > b.Download
-			}
-		case "conns":
-			if a.Connections != b.Connections {
-				return a.Connections > b.Connections
-			}
-		case "last_seen":
-			if a.LastSeen != b.LastSeen {
-				return a.LastSeen > b.LastSeen
-			}
-		default:
-			ta, tb := a.Upload+a.Download, b.Upload+b.Download
-			if ta != tb {
-				return ta > tb
-			}
-		}
-		return a.Target < b.Target
-	})
-
-	totalMatched := len(targets)
-	if len(targets) > limit {
-		targets = targets[:limit]
-	}
-
+	rangeParam := r.URL.Query().Get("range")
+	query := parseTargetQuery(r.URL.Query())
+	total, targets := s.aggregate(rangeParam).topTargets(query)
 	render.JSON(w, r, render.M{
 		"enabled": s.Enabled(),
 		"range":   rangeParam,
-		"scope":   scope,
-		"total":   totalMatched,
+		"scope":   query.scope,
+		"total":   total,
 		"targets": targets,
 	})
 }
 
 func (s *Service) handleClients(w http.ResponseWriter, r *http.Request) {
 	rangeParam := r.URL.Query().Get("range")
-	view := s.aggregate(rangeParam)
-
-	clients := make([]*ClientRecord, 0, len(view.clients))
-	for _, c := range view.clients {
-		clients = append(clients, c)
-	}
-	sort.Slice(clients, func(i, j int) bool {
-		ti := clients[i].ProxiedUpload + clients[i].ProxiedDownload
-		tj := clients[j].ProxiedUpload + clients[j].ProxiedDownload
-		if ti != tj {
-			return ti > tj
-		}
-		return (clients[i].Upload + clients[i].Download) > (clients[j].Upload + clients[j].Download)
-	})
 	render.JSON(w, r, render.M{
 		"enabled": s.Enabled(),
 		"range":   rangeParam,
-		"clients": clients,
+		"clients": s.aggregate(rangeParam).clientList(),
 	})
 }
 
@@ -279,19 +198,7 @@ func (s *Service) handleFlush(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleSystemStatus(modeGetter func() string, modeListGetter func() []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
-		inuse := ms.StackInuse + ms.HeapInuse + ms.HeapIdle - ms.HeapReleased
-
-		var tags string
-		if info, ok := debug.ReadBuildInfo(); ok {
-			for _, st := range info.Settings {
-				if st.Key == "-tags" {
-					tags = st.Value
-					break
-				}
-			}
-		}
+		inuse, sys := memoryUsage()
 
 		var configMtime int64
 		if s.configPath != "" {
@@ -336,10 +243,10 @@ func (s *Service) handleSystemStatus(modeGetter func() string, modeListGetter fu
 			"variant":            "mi-singbox",
 			"go_version":         runtime.Version(),
 			"arch":               runtime.GOOS + "/" + runtime.GOARCH,
-			"tags":               tags,
+			"tags":               s.buildTags,
 			"uptime_seconds":     int64(time.Since(s.startedAt).Seconds()),
 			"memory_inuse":       inuse,
-			"memory_sys":         ms.Sys,
+			"memory_sys":         sys,
 			"goroutines":         runtime.NumGoroutine(),
 			"active_connections": activeConns,
 			"mode":               mode,
@@ -352,6 +259,33 @@ func (s *Service) handleSystemStatus(modeGetter func() string, modeListGetter fu
 			"bypass_ips":         bypassIPs,
 		})
 	}
+}
+
+// memoryUsage reads the same figures as runtime.ReadMemStats without stopping the world.
+func memoryUsage() (inuse, sys uint64) {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples)
+	for _, sample := range samples[:4] {
+		inuse += sample.Value.Uint64()
+	}
+	return inuse, samples[4].Value.Uint64()
+}
+
+func readBuildTags() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "-tags" {
+				return setting.Value
+			}
+		}
+	}
+	return ""
 }
 
 func readNonCommentLines(path string) []string {
