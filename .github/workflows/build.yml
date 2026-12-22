@@ -45,7 +45,7 @@ jobs:
         run: npm test
 
   webui:
-    name: webui · build
+    name: webui · tsc + tests + build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -58,6 +58,8 @@ jobs:
           cache: npm
           cache-dependency-path: webui/package-lock.json
       - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
       - run: npm run build
       - uses: actions/upload-artifact@v7
         with:

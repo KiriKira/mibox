@@ -591,7 +591,8 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
 
   const config: Record<string, unknown> = {
     log: {
-      level: 'info',
+      // 每条连接的 info 日志会经 procd 写进 syslog；面板「日志」页不受此级别限制，可随时看到 debug
+      level: 'warn',
       timestamp: true,
     },
     inbounds,

@@ -39,18 +39,35 @@ tar -C "$UPSTREAM_DIR" --exclude='.git' -cf - . | tar -C "$BUILD_DIR" -xf -
 
 echo "==> Applying mi-singbox overlay & patches..."
 python3 "$SCRIPT_DIR/apply_patches.py" "$BUILD_DIR"
+python3 "$SCRIPT_DIR/apply_patches.py" "$BUILD_DIR" >/dev/null # applying them again must be harmless
+
+if [ "${SLIM:-1}" = "1" ]; then
+  echo "==> Cutting code this router never runs (SLIM=0 to keep it)..."
+  python3 "$SCRIPT_DIR/slim.py" "$BUILD_DIR" "$GO_BIN"
+fi
 
 cd "$BUILD_DIR"
 
-echo "==> Running trafficstats unit tests..."
-"$GO_BIN" test -v -tags "$TAGS" ./experimental/trafficstats/...
+# Inlining trades size for speed. Pure control-plane packages (netlink setup, config decoding,
+# the dashboard's HTTP/JSON, X.509) do not need that trade; the data path keeps it.
+COLD_GCFLAGS=()
+if [ "${SLIM:-1}" = "1" ]; then
+  for pkg in github.com/sagernet/netlink/... github.com/cilium/ebpf/... github.com/jsimonetti/rtnetlink/... \
+    github.com/mdlayher/... github.com/sagernet/nftables/... github.com/go-chi/... github.com/sagernet/sing-box/option \
+    golang.org/x/text/... debug/... encoding/json/... encoding/asn1 net/http crypto/x509 mime/...; do
+    COLD_GCFLAGS+=("-gcflags=$pkg=-l")
+  done
+fi
+
+echo "==> Running unit tests..."
+"$GO_BIN" test -tags "$TAGS" ./log/ ./common/trafficcontrol/... ./experimental/trafficstats/...
 
 LDFLAGS_SHARED="$(cat release/LDFLAGS 2>/dev/null || true)"
 LDFLAGS="-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' ${LDFLAGS_SHARED} -s -w -buildid="
 
 echo "==> Building linux/arm64 (Xiaomi BE6500 Pro / OpenWrt 6.18 eBPF, tags=$TAGS)..."
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-  "$GO_BIN" build -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" \
+  "$GO_BIN" build -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" ${COLD_GCFLAGS[@]+"${COLD_GCFLAGS[@]}"} \
   -o "$DIST_DIR/sing-box-linux-arm64" ./cmd/mi-singbox
 
 gzip -9c "$DIST_DIR/sing-box-linux-arm64" > "$DIST_DIR/sing-box-linux-arm64.gz"
@@ -60,7 +77,7 @@ if [ "${BUILD_HOST:-1}" = "1" ]; then
   HOST_ARCH="$("$GO_BIN" env GOHOSTARCH)"
   echo "==> Building host binary (${HOST_OS}/${HOST_ARCH}) for local validation..."
   CGO_ENABLED=0 GOOS="$HOST_OS" GOARCH="$HOST_ARCH" \
-    "$GO_BIN" build -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" \
+    "$GO_BIN" build -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" ${COLD_GCFLAGS[@]+"${COLD_GCFLAGS[@]}"} \
     -o "$DIST_DIR/sing-box-${HOST_OS}-${HOST_ARCH}" ./cmd/mi-singbox
   "$DIST_DIR/sing-box-${HOST_OS}-${HOST_ARCH}" version
 fi
