@@ -1,10 +1,13 @@
 {
   "name": "mi-singbox-webui",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "mock": "node dev/mock.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
     "build": "vite build"
   },
   "dependencies": {

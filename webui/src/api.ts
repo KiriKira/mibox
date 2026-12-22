@@ -1,3 +1,5 @@
+import { createStore } from './lib/store';
+
 export interface ProxyInfo {
   name: string;
   type: string;
@@ -167,23 +169,47 @@ export interface PendingRule {
   nonce: number;
 }
 
+export interface Dashboard {
+  summary: StatsSummary;
+  nodes: NodeRecord[];
+  targets: TargetRecord[];
+  targets_total: number;
+  clients: ClientRecord[];
+}
+
+export interface DeviceRecord {
+  ip: string;
+  mac: string;
+  name: string;
+}
+
 const SECRET_KEY = 'mi_singbox_secret';
 
-export function getSecret(): string {
-  const urlSecret = new URLSearchParams(window.location.search).get('secret');
-  if (urlSecret !== null) {
-    localStorage.setItem(SECRET_KEY, urlSecret);
-    return urlSecret;
-  }
-  return localStorage.getItem(SECRET_KEY) || '';
+function readSecret(): string {
+  const url = new URL(window.location.href);
+  const fromUrl = url.searchParams.get('secret');
+  if (fromUrl === null) return localStorage.getItem(SECRET_KEY) || '';
+  localStorage.setItem(SECRET_KEY, fromUrl);
+  // Remembered now, so it no longer has to sit in the address bar and history.
+  url.searchParams.delete('secret');
+  history.replaceState(null, '', url);
+  return fromUrl;
 }
 
-export function setSecret(secret: string): void {
-  localStorage.setItem(SECRET_KEY, secret);
+let secret = readSecret();
+
+export const getSecret = (): string => secret;
+
+export function setSecret(next: string): void {
+  secret = next;
+  localStorage.setItem(SECRET_KEY, next);
 }
+
+/** True once the core has refused our secret; the app then asks for a new one. */
+export const authNeeded = createStore(false);
 
 export function apiBase(): string {
-  // Served at /ui/ on the controller host:port, so API root is origin
+  // The core serves this page at /ui/, so its API lives on the same origin.
   return window.location.origin;
 }
 
@@ -195,7 +221,6 @@ export class AuthError extends Error {
 }
 
 export async function apiFetch<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
-  const secret = getSecret();
   const headers = new Headers(init.headers || {});
   if (secret) {
     headers.set('Authorization', `Bearer ${secret}`);
@@ -205,6 +230,7 @@ export async function apiFetch<T = unknown>(path: string, init: RequestInit = {}
   }
   const res = await fetch(`${apiBase()}${path}`, { ...init, headers });
   if (res.status === 401) {
+    authNeeded.set(true);
     throw new AuthError();
   }
   if (res.status === 204) {
@@ -256,7 +282,6 @@ export async function getProxies(): Promise<Record<string, ProxyInfo>> {
 export function wsUrl(path: string, params: Record<string, string> = {}): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const u = new URL(`${proto}//${window.location.host}${path}`);
-  const secret = getSecret();
   if (secret) u.searchParams.set('token', secret);
   for (const [k, v] of Object.entries(params)) {
     u.searchParams.set(k, v);
@@ -264,40 +289,3 @@ export function wsUrl(path: string, params: Record<string, string> = {}): string
   return u.toString();
 }
 
-export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let i = 0;
-  let n = bytes;
-  while (n >= 1024 && i < units.length - 1) {
-    n /= 1024;
-    i++;
-  }
-  return `${n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)} ${units[i]}`;
-}
-
-export function formatSpeed(bps: number): string {
-  return `${formatBytes(bps)}/s`;
-}
-
-export function formatUptime(sec: number): string {
-  if (!sec || sec < 0) return '0s';
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = Math.floor(sec % 60);
-  if (d > 0) return `${d}天 ${h}小时`;
-  if (h > 0) return `${h}小时 ${m}分`;
-  if (m > 0) return `${m}分 ${s}秒`;
-  return `${s}秒`;
-}
-
-export function formatRelativeTime(unixSec: number): string {
-  if (!unixSec) return '-';
-  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
-  if (diff < 60) return `${diff}秒前`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
-  const d = new Date(unixSec * 1000);
-  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}

@@ -1,190 +1,160 @@
-import { useEffect, useState, useCallback, useRef } from 'preact/hooks';
-import { apiFetch, AuthError, getSecret, PendingRule, setSecret, SystemStatus } from './api';
-import { OverviewTab } from './components/OverviewTab';
-import { ProxiesTab } from './components/ProxiesTab';
-import { ConnectionsTab } from './components/ConnectionsTab';
-import { RulesTab } from './components/RulesTab';
-import { StatsTab } from './components/StatsTab';
-import { SystemTab } from './components/SystemTab';
+import { useEffect, useState } from 'preact/hooks';
+import { authNeeded, getSecret, setSecret } from './api';
+import { useLive } from './lib/live';
+import { useStore } from './lib/store';
+import { Connections } from './pages/Connections';
+import { Overview } from './pages/Overview';
+import { Proxies } from './pages/Proxies';
+import { Rules } from './pages/Rules';
+import { Stats } from './pages/Stats';
+import { System } from './pages/System';
+import { hrefOf, PAGES, route } from './route';
+import { modeLabel, offline, refreshStatus, setMode, startStatus, status } from './state';
+import { cycleTheme, THEME_LABELS, themeChoice } from './theme';
+import { ConfirmHost, Dialog, Segmented, ToastHost } from './ui/controls';
+import { Icon } from './ui/icons';
+import { Palette } from './ui/Palette';
 
-type TabKey = 'overview' | 'proxies' | 'connections' | 'rules' | 'stats' | 'system';
+function SecretDialog(props: { open: boolean; required: boolean; onClose: () => void; onSaved: () => void }) {
+  const [value, setValue] = useState(getSecret());
+  const submit = (ev: Event) => {
+    ev.preventDefault();
+    setSecret(value.trim());
+    props.onSaved();
+  };
+  return (
+    <Dialog open={props.open} label="访问密钥" dismissable={!props.required} onClose={props.onClose}>
+      <form onSubmit={submit}>
+        <h2>{props.required ? '需要访问密钥' : '访问密钥'}</h2>
+        <p>填写配置文件里 clash_api 的 secret。没有设置就留空。</p>
+        <input
+          type="password"
+          class="input"
+          autofocus
+          autocomplete="current-password"
+          aria-label="访问密钥"
+          value={value}
+          onInput={(e) => setValue(e.currentTarget.value)}
+        />
+        <div class="dialog-actions">
+          {!props.required && <button type="button" class="btn" onClick={props.onClose}>取消</button>}
+          <button type="submit" class="btn primary">保存并连接</button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
 
-const TABS: Array<{ key: TabKey; label: string }> = [
-  { key: 'overview', label: '概览' },
-  { key: 'proxies', label: '节点' },
-  { key: 'connections', label: '连接' },
-  { key: 'rules', label: '规则' },
-  { key: 'stats', label: '流量统计' },
-  { key: 'system', label: '日志与系统' },
-];
+function ModeSwitch() {
+  const s = useStore(status);
+  const modes = s?.mode_list?.length ? s.mode_list : ['Rule', 'Global', 'Direct'];
+  const current = modes.find((m) => m.toLowerCase() === (s?.mode || 'Rule').toLowerCase()) ?? modes[0];
+  return (
+    <Segmented
+      name="mode"
+      label="代理模式"
+      value={current}
+      options={modes.map((m) => ({ value: m, label: modeLabel(m) }))}
+      onChange={setMode}
+    />
+  );
+}
 
 export function App() {
-  const [tab, setTab] = useState<TabKey>('overview');
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => (localStorage.getItem('mi_theme') === 'light' ? 'light' : 'dark'));
-  const [needAuth, setNeedAuth] = useState(false);
-  const [showSecretModal, setShowSecretModal] = useState(false);
-  const [secretInput, setSecretInput] = useState(getSecret());
-  const [status, setStatus] = useState<SystemStatus | null>(null);
-  const [online, setOnline] = useState(true);
-  const [errMsg, setErrMsg] = useState('');
-  const [pendingRule, setPendingRule] = useState<PendingRule | null>(null);
-  const pendingNonceRef = useRef(0);
+  const { page, query } = useStore(route);
+  const s = useStore(status);
+  const problem = useStore(offline);
+  const refused = useStore(authNeeded);
+  const choice = useStore(themeChoice);
+  const [askSecret, setAskSecret] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [session, setSession] = useState(0);
 
-  const handleQuickAddRule = useCallback((host: string, outbound: string) => {
-    setPendingRule({
-      type: 'DOMAIN-SUFFIX',
-      value: host,
-      outbound: outbound || '🚀 节点选择',
-      nonce: ++pendingNonceRef.current,
-    });
-    setTab('rules');
-  }, []);
-
-  const handleConsumePendingRule = useCallback(() => {
-    setPendingRule(null);
-  }, []);
+  useLive(() => (refused ? undefined : startStatus()), [refused, session]);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('mi_theme', theme);
-  }, [theme]);
-
-  const fetchStatus = useCallback(async () => {
-    try {
-      const s = await apiFetch<SystemStatus>('/api/system/status');
-      setStatus(s);
-      setOnline(true);
-      setNeedAuth(false);
-      setErrMsg('');
-    } catch (e) {
-      if (e instanceof AuthError) {
-        setNeedAuth(true);
-      } else {
-        setOnline(false);
-        setErrMsg(e instanceof Error ? e.message : String(e));
+    const onKey = (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault();
+        setPaletteOpen((open) => !open);
       }
-    }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   useEffect(() => {
-    fetchStatus();
-    const timer = setInterval(fetchStatus, 5000);
-    return () => clearInterval(timer);
-  }, [fetchStatus]);
+    const label = PAGES.find((p) => p.key === page)!.label;
+    document.title = page === 'overview' ? 'mi-singbox' : `${label} - mi-singbox`;
+  }, [page]);
 
-  const handleModeChange = async (mode: string) => {
-    try {
-      await apiFetch('/configs', { method: 'PATCH', body: JSON.stringify({ mode }) });
-      fetchStatus();
-    } catch (e) {
-      setErrMsg(e instanceof Error ? e.message : String(e));
-    }
-  };
-
-  const handleSaveSecret = (e: Event) => {
-    e.preventDefault();
-    setSecret(secretInput.trim());
-    setShowSecretModal(false);
-    setNeedAuth(false);
-    fetchStatus();
-  };
-
-  if (needAuth || showSecretModal) {
-    return (
-      <div class="auth-box">
-        <h3 style={{ margin: '0 0 6px' }}>mi-singbox 认证</h3>
-        <p class="muted" style={{ margin: '0 0 14px', fontSize: 13 }}>
-          请输入 Clash API Secret（与配置文件中的 secret 一致）：
-        </p>
-        <form onSubmit={handleSaveSecret}>
-          <input
-            type="password"
-            class="input"
-            style={{ width: '100%', marginBottom: 12 }}
-            placeholder="Secret（留空表示无密码）"
-            value={secretInput}
-            onInput={(e) => setSecretInput((e.target as HTMLInputElement).value)}
-            autoFocus
-          />
-          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-            {!needAuth && (
-              <button type="button" class="btn" onClick={() => setShowSecretModal(false)}>取消</button>
-            )}
-            <button type="submit" class="btn primary">连接</button>
-          </div>
-        </form>
-      </div>
-    );
-  }
-
-  const modeList = status?.mode_list?.length ? status.mode_list : ['Rule', 'Global', 'Direct'];
-  const currentMode = status?.mode || 'Rule';
+  const nav = (
+    <nav class="nav" aria-label="页面">
+      {PAGES.map((p) => (
+        <a key={p.key} href={hrefOf(p.key)} aria-current={p.key === page ? 'page' : undefined}>
+          <Icon name={p.key} size={20} />
+          <span>{p.label}</span>
+        </a>
+      ))}
+    </nav>
+  );
 
   return (
-    <div class="app-shell">
+    <>
       <header class="topbar">
-        <div class="brand">
-          <span class={`dot ${online ? '' : 'off'}`} />
-          <span>mi-singbox</span>
-          {status && <span class="badge accent mono">{status.version}</span>}
-        </div>
-        <div class="topbar-right">
-          <div class="segmented" title="路由模式">
-            {modeList.map((m) => (
-              <button
-                key={m}
-                class={currentMode.toLowerCase() === m.toLowerCase() ? 'active' : ''}
-                onClick={() => handleModeChange(m)}
-              >
-                {m}
-              </button>
-            ))}
+        <div class="wrap topbar-in">
+          <a class="brand" href={hrefOf('overview')} title={s ? `内核 ${s.version}` : undefined}>
+            <span class={`brand-dot ${problem ? 'is-off' : s ? 'is-on' : ''}`} />
+            <span>mi-singbox</span>
+            <span class="sr-only">{problem ? '，内核离线' : s ? '，内核在线' : ''}</span>
+          </a>
+          {nav}
+          <div class="topbar-tools">
+            <button type="button" class="btn find" onClick={() => setPaletteOpen(true)} aria-label="快速操作">
+              <Icon name="search" size={16} />
+              <span>快速操作</span>
+              <kbd>{/Mac|iP/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</kbd>
+            </button>
+            <ModeSwitch />
+            <button type="button" class="btn icon-only quiet" onClick={cycleTheme} title={`主题：${THEME_LABELS[choice]}`} aria-label={`主题：${THEME_LABELS[choice]}，点击切换`}>
+              <Icon name={choice} />
+            </button>
+            <button type="button" class="btn icon-only quiet" onClick={() => setAskSecret(true)} title="访问密钥" aria-label="访问密钥">
+              <Icon name="key" />
+            </button>
           </div>
-          <button
-            class="btn sm"
-            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-            title="切换深/浅色主题"
-          >
-            {theme === 'dark' ? '浅色' : '深色'}
-          </button>
-          <button class="btn sm" onClick={() => setShowSecretModal(true)} title="设置 API Secret">
-            密钥
-          </button>
         </div>
       </header>
 
-      {errMsg && (
-        <div class="card" style={{ borderColor: 'var(--red)', marginBottom: 12, color: 'var(--red)' }}>
-          连接异常：{errMsg}
+      {problem && (
+        <div class="wrap">
+          <p class="banner bad" role="alert">连不上内核，正在重试。{problem !== 'Failed to fetch' && `（${problem}）`}</p>
         </div>
       )}
 
-      <nav class="tabs">
-        {TABS.map((t) => (
-          <button key={t.key} class={tab === t.key ? 'active' : ''} onClick={() => setTab(t.key)}>
-            {t.label}
-          </button>
-        ))}
-      </nav>
-
-      <main>
-        {tab === 'overview' && <OverviewTab status={status} onRefreshStatus={fetchStatus} onAuthError={() => setNeedAuth(true)} />}
-        {tab === 'proxies' && <ProxiesTab onAuthError={() => setNeedAuth(true)} />}
-        {tab === 'connections' && (
-          <ConnectionsTab onAuthError={() => setNeedAuth(true)} onQuickAddRule={handleQuickAddRule} />
-        )}
-        {tab === 'rules' && (
-          <RulesTab
-            status={status}
-            onRefreshStatus={fetchStatus}
-            onAuthError={() => setNeedAuth(true)}
-            pendingRule={pendingRule}
-            onConsumePendingRule={handleConsumePendingRule}
-          />
-        )}
-        {tab === 'stats' && <StatsTab onRefreshStatus={fetchStatus} onAuthError={() => setNeedAuth(true)} />}
-        {tab === 'system' && <SystemTab status={status} onAuthError={() => setNeedAuth(true)} />}
+      <main key={session}>
+        {refused ? null : page === 'overview' ? <Overview />
+          : page === 'proxies' ? <Proxies />
+          : page === 'connections' ? <Connections query={query} />
+          : page === 'rules' ? <Rules />
+          : page === 'stats' ? <Stats />
+          : <System />}
       </main>
-    </div>
+
+      <Palette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <SecretDialog
+        open={refused || askSecret}
+        required={refused}
+        onClose={() => setAskSecret(false)}
+        onSaved={() => {
+          setAskSecret(false);
+          authNeeded.set(false);
+          setSession((n) => n + 1);
+          refreshStatus();
+        }}
+      />
+      <ConfirmHost />
+      <ToastHost />
+    </>
   );
 }

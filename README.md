@@ -6,12 +6,15 @@
   - 协议精简：仅保留 **Trojan / VLESS (Reality + Multiplex) / Hysteria2 (Salamander)** 出站（含 `ws / grpc / httpupgrade` 传输层）及 **REDIRECT / TPROXY / Direct DNS / Mixed (7890)** 入站，彻底移除 TUN、WireGuard、Tailscale、VMess、SS、OpenVPN、OpenConnect、Cloudflared、ACME 等膨胀组件及 50+ 冗余 CLI。
   - **内置持久化流量统计（`experimental/trafficstats`）**：支持实时开关、零拷贝复用 `trafficcontrol` 计数器，按天分桶记录 **每个节点流量**、**被代理域名/IP 流量**、**局域网设备流量**；有界内存上限 + 5 分钟脏刷盘 + 退出优雅落盘保护 NAND 闪存。
   - 支持 `SIGHUP` 配置预检 + 热重载。
-- **`webui/`**：自研极简一体化 Web 面板（Preact + Vite，纯静态无外部 CDN，总产物 <150 KB），直接由内核挂载在 `:9999/ui`：
-  - 概览（实时速率图、7天分布、流量统计总开关、一键更新订阅、热重载）
-  - 节点管理（策略组切换 + 分组/单节点测速 + 自动持久记忆）
-  - 实时连接管理
-  - 流量统计（按节点 / 被代理域名与 IP / 局域网设备，支持今日/7天/30天/全部筛选与搜索）
-  - 实时日志与系统状态
+- **`webui/`**：自研一体化 Web 面板（Preact + Vite，纯静态、无外部 CDN，压缩后约 55 KB），由内核直接挂载在 `:9999/ui`。同一套界面适配电脑与手机、深色与浅色：
+  - **概览**：实时流向图（左边是出口节点，右边是家里的设备，水流宽度随速率变化，光点方向就是数据方向），两分钟吞吐曲线，七天流量，更新订阅与热重载
+  - **节点**：策略组切换、分组与单节点测速、按延迟排序
+  - **连接**：虚拟列表，数千条连接也流畅；每条连接的实时速度；按设备、节点、规则搜索；一键转成规则
+  - **规则**：在线编辑 `custom_rules.conf`，保存并热更新
+  - **统计**：按目标、节点、设备查看今天 / 7 天 / 30 天 / 全部
+  - **系统**：内核信息、不走代理的设备、实时日志（级别与配置里的 `log.level` 无关）
+  - `Ctrl/⌘ K` 打开快速操作：跳转页面、切换模式、直接切节点、查设备
+  - 页面切到后台时停止所有轮询与 WebSocket，不占路由器资源
 - **`router/`**：专为 BE6500 Pro 编写的极简管理脚本（`procd` + `iptables + ipset`）：
   - **TCP `REDIRECT` (:7892) + UDP `TPROXY` (:7893) + DNS 劫持 (:1053)**，零 TUN 开销；
   - **FakeIP (`198.18.0.0/15`) 全端口拦截 + 直连 IP `COMMON_PORTS` 过滤 + `cn_ip` ipset 放行**：域名访问非标端口全代理，BT/PT/P2P 随机端口与国内流量直走高通 PPE 硬件转发加速；
@@ -28,9 +31,25 @@
 # 构建一体化 Web 面板
 cd webui && npm install && npm run build
 
+# 开发面板：先起一个假内核，再起 Vite；MIBOX_CORE=http://路由器:9999 可以直连真内核
+cd webui && npm run mock
+cd webui && npm run dev
+
 # 运行 Cloudflare Worker 单元测试（含 sing-box check 集成校验）
 cd worker && npm test
 ```
+
+### 内核瘦身与统计接口
+
+`core/build.sh` 默认运行 `core/slim.py`，去掉这台路由器用不到的部分：本机（cgroup）平面的 eBPF 对象、Hysteria2 realm 的 UPnP / NAT-PMP、pprof / expvar、D-Bus（systemd-resolved、NetworkManager 等）、面板在线下载；并对只在启动或打开面板时运行的包关闭内联。数据通路不受影响。需要完整版时用 `SLIM=0 ./core/build.sh`。
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/stats/flows` | 设备与节点之间的累计字节数（单调递增，仅在内存中），两次轮询相减得到实时速率；`epoch` 变化表示计数器已归零 |
+| `GET /api/stats/dashboard?range=&scope=&sort=&limit=&q=` | 一次返回汇总、节点、目标、设备，代替原来的四个请求 |
+| `GET /api/system/devices` | 从 `/tmp/dhcp.leases` 读取的设备名 |
+
+面板依赖这些接口，请用 `install.sh` 同时更新内核和面板。
 
 ### 一键安装与 TUI 控制台
 ```bash
