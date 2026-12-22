@@ -142,7 +142,59 @@ func TestDataPlane(t *testing.T) {
 	}
 	core.stop(t)
 
-	core = n.startCore(t, func(shared map[string]any) { shared["exclude_mac_address"] = []string{lanMAC} })
+	core = n.startCore(t, func(_, shared map[string]any) { shared["proxy_port"] = []int{wanPort} })
+	t.Run("only the listed ports of real addresses are proxied", func(t *testing.T) {
+		for _, f := range families {
+			for _, network := range []string{"tcp", "udp"} {
+				n.expect(t, n.dial(t, n.lan, network, f.wan, wanPort), f.router, f.name+" listed "+network)
+				n.expect(t, n.dial(t, n.lan, network, f.wan, slowPort), f.lan, f.name+" unlisted "+network)
+				n.expect(t, n.dial(t, n.wan, network, f.lan, lanPort), f.wan, f.name+" in "+network)
+			}
+			address := n.resolve(t, f) // DNS is still answered here though port 53 is not listed
+			for _, port := range []int{wanPort, slowPort} {
+				for _, network := range []string{"tcp", "udp"} {
+					got, err := ask(n.dial(t, n.lan, network, address, port), 3*time.Second)
+					if err != nil || !slices.ContainsFunc(families, func(f family) bool { return f.router == got }) {
+						t.Fatalf("FakeIP %s port %d %s: the far end saw %q (%v), want the router", f.name, port, network, got, err)
+					}
+				}
+			}
+		}
+	})
+	core.stop(t)
+
+	// Everything but a proxy server is blocked now, so what gets through was recognized as one.
+	core = n.startCore(t, func(config, _ map[string]any) {
+		servers := config["dns"].(map[string]any)["servers"].([]any)
+		servers[0].(map[string]any)["predefined"].(map[string]any)["node.test"] = []string{"203.0.113.2", "2001:db8:1::2"}
+		config["outbounds"] = append(config["outbounds"].([]any),
+			map[string]any{"type": "block", "tag": "blocked"},
+			map[string]any{"type": "trojan", "tag": "node", "server": "node.test", "server_port": 443, "password": "x"})
+		config["route"].(map[string]any)["final"] = "blocked"
+	})
+	t.Run("a client's own tunnel is not proxied again", func(t *testing.T) {
+		for _, f := range families {
+			var err error
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+				if err = n.try(f.wan, f.router); err == nil { // the server's domain has been resolved
+					break
+				}
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", f.name, err)
+			}
+			n.expect(t, n.dial(t, n.lan, "udp", f.wan, wanPort), f.router, f.name+" udp")
+			other := netip.MustParseAddr(f.flood).Next().String()
+			for what, address := range map[string]string{"another address": other, "FakeIP": n.resolve(t, f)} {
+				if got, err := ask(n.dial(t, n.lan, "udp", address, wanPort), time.Second); err == nil {
+					t.Fatalf("%s: %s was treated like the server, the far end saw %q", f.name, what, got)
+				}
+			}
+		}
+	})
+	core.stop(t)
+
+	core = n.startCore(t, func(_, shared map[string]any) { shared["exclude_mac_address"] = []string{lanMAC} })
 	defer core.stop(t)
 	t.Run("an excluded device is left alone", func(t *testing.T) {
 		for _, f := range families {
@@ -601,14 +653,11 @@ type testCore struct {
 	net     *testNet
 }
 
-func (n *testNet) startCore(t *testing.T, change func(shared map[string]any)) *testCore {
+func (n *testNet) startCore(t *testing.T, change func(config, shared map[string]any)) *testCore {
 	t.Helper()
 	shared := map[string]any{
 		"enabled": true, "data_plane": "packet_rewrite", "dns_mode": "respect_policy", "interface": []string{"br-lan"},
 		"ipv6": n.ipv6, "bypass_private_address": true, "bypass_port": []int{3478},
-	}
-	if change != nil {
-		change(shared)
 	}
 	config := map[string]any{
 		"log": map[string]any{"level": "warn"},
@@ -629,6 +678,9 @@ func (n *testNet) startCore(t *testing.T, change func(shared map[string]any)) *t
 			"default_domain_resolver": "hosts",
 			"rules":                   []any{map[string]any{"port": 53, "action": "hijack-dns"}},
 		},
+	}
+	if change != nil {
+		change(config, shared)
 	}
 	directory := t.TempDir()
 	path := filepath.Join(directory, "config.json")
