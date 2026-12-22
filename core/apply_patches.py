@@ -99,17 +99,21 @@ def patch_trafficcontrol_manager(build_dir: Path) -> None:
         "\tfor element := m.closedConnections.Front(); element != nil; element = element.Next() {\n"
         "\t\tuplinkTotal += element.Value.Upload.Load()\n"
         "\t\tdownlinkTotal += element.Value.Download.Load()\n"
-        "\t}",
+        "\t}\n"
+        "\tm.connections.Range(",
         "\tuplinkTotal = m.closedUploadTotal\n"
-        "\tdownlinkTotal = m.closedDownloadTotal",
+        "\tdownlinkTotal = m.closedDownloadTotal\n"
+        "\tm.connections.Range(",
     )
     replace_once(
         p,
+        "\tdefer m.closedConnectionsAccess.Unlock()\n"
         "\tfor element := m.closedConnections.Front(); element != nil; element = element.Next() {\n"
         "\t\tm.closedUploadTotal += element.Value.Upload.Load()\n"
         "\t\tm.closedDownloadTotal += element.Value.Download.Load()\n"
         "\t}\n"
         "\tm.closedConnections.Init()",
+        "\tdefer m.closedConnectionsAccess.Unlock()\n"
         "\tm.closedConnections.Init()",
     )
 
@@ -182,6 +186,8 @@ def patch_clashapi_connections(build_dir: Path) -> None:
     # instead of nested map[string]any skips the key sorting and most allocations.
     p = build_dir / "experimental/clashapi/connections.go"
     text = p.read_text(encoding="utf-8")
+    if "type connectionJSON struct" in text:
+        return
     start = text.index("\treturn json.Marshal(map[string]any{\n\t\t\"id\": c.ID,")
     end = text.index("\n}\n", start)
     text = text[:start] + (
@@ -241,13 +247,15 @@ def patch_log_audience(build_dir: Path) -> None:
     replace_once(
         p,
         "\tobserver          *observable.Observer[Entry]\n",
-        "\tobserver          *observable.Observer[Entry]\n\tsubscriptions     atomic.Int32\n",
+        "\tobserver          *observable.Observer[Entry]\n\tviewers           sync.Map // observable.Subscription[Entry] -> struct{}\n"
+        "\tsubscriptions     atomic.Int32\n",
     )
     replace_once(
         p,
         "\treturn f.observer.Subscribe()\n",
         "\tsubscription, done, err = f.observer.Subscribe()\n"
         "\tif err == nil {\n"
+        "\t\tf.viewers.Store(subscription, struct{}{})\n"
         "\t\tf.subscriptions.Add(1)\n"
         "\t}\n"
         "\treturn\n",
@@ -255,7 +263,11 @@ def patch_log_audience(build_dir: Path) -> None:
     replace_once(
         p,
         "\tf.observer.UnSubscribe(sub)\n",
-        "\tf.subscriptions.Add(-1)\n\tf.observer.UnSubscribe(sub)\n",
+        # The observer ignores a second UnSubscribe, so the count has to as well.
+        "\tif _, watching := f.viewers.LoadAndDelete(sub); watching {\n"
+        "\t\tf.subscriptions.Add(-1)\n"
+        "\t}\n"
+        "\tf.observer.UnSubscribe(sub)\n",
     )
     replace_once(
         p,

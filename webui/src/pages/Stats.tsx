@@ -4,6 +4,7 @@ import { formatAgo, formatBytes, formatCount } from '../lib/format';
 import { poll, useLive } from '../lib/live';
 import { useStore } from '../lib/store';
 import { go } from '../route';
+import { deviceQuery } from '../lib/devices';
 import { deviceName, devices, notify, reason, setRecording, status } from '../state';
 import { confirmAction, Empty, Segmented, Switch } from '../ui/controls';
 import { Icon } from '../ui/icons';
@@ -273,7 +274,7 @@ export function Stats() {
                 return (
                   <tr key={c.ip}>
                     <td title={`代理 ${formatBytes(p)}，直连 ${formatBytes(c.upload + c.download - p)}`}>
-                      <button type="button" class="link main" onClick={() => go('connections', c.ip)}>{deviceName(names, c.ip)}</button>
+                      <button type="button" class="link main" onClick={() => go('connections', deviceQuery(names, c.ip))}>{deviceName(names, c.ip)}</button>
                       <Share proxied={p} direct={c.upload + c.download - p} max={biggest.clients} />
                     </td>
                     <td class="wide">{c.ip}</td>

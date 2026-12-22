@@ -25,6 +25,8 @@ const devices = [
   ['192.168.31.31', 'PS5'], ['192.168.31.40', 'iPad'], ['192.168.31.52', 'NAS'],
   ['192.168.31.77', ''], ['192.168.31.104', 'Mi-TV'],
 ].map(([ip, name], i) => ({ ip, name, mac: `a4:5e:60:0${i}:1c:2${i}` }));
+// Most devices also have an IPv6 address, which the core lists after the IPv4 leases.
+const devices6 = devices.filter((_, i) => i % 3 !== 2).map((d, i) => ({ ...d, ip: `2001:db8:31::${(0xa1b2 + i * 977).toString(16)}` }));
 const nodes = ['香港 01 IEPL', '香港 02 IEPL', '日本 03 专线', '美国 01 洛杉矶', '新加坡 02', '日本 05 大阪', '美国 07 圣何塞', '台湾 01', '韩国 02', '新加坡 04', '香港 03 BGP', '德国 01 法兰克福'];
 const sites = [
   ['rr4---sn-npoe7ner.googlevideo.com', '📹 油管视频', 2], ['ipv4-c012-hkg001-ix.1.oca.nflxvideo.net', '🎥 奈飞视频', 0],
@@ -76,7 +78,7 @@ const spawn = (age = 0) => {
     id: randomUUID(), start: new Date(Date.now() - age * 1000).toISOString(), upload: 0, download: 0, chains: [leaf, group],
     rule: `rule_set=${group.slice(-4)} => route(${group})`, life: heavy ? 60 + rnd() * 200 : 4 + rnd() * 90,
     pace: quiet ? 0 : heavy ? (0.3 + rnd() ** 2 * 5) * MB : rnd() ** 4 * 160 * 1024, beat: rnd() * 6,
-    metadata: { network: rnd() < 0.24 ? 'udp' : 'tcp', type: 'ebpf', sourceIP: device.ip, sourcePort: '51234', destinationIP: domain ? '198.18.0.21' : host, destinationPort: '443', host: domain ? host : '' },
+    metadata: { network: rnd() < 0.24 ? 'udp' : 'tcp', type: 'ebpf', sourceIP: (rnd() < 0.4 && devices6.find((d) => d.mac === device.mac)?.ip) || device.ip, sourcePort: '51234', destinationIP: domain ? '198.18.0.21' : host, destinationPort: '443', host: domain ? host : '' },
   };
 };
 if (!quiet) for (let i = 0; i < wanted; i++) conns.push(spawn(rnd() * 900));
@@ -177,7 +179,7 @@ async function api(req, url) {
   const at = `${req.method} ${path}`;
   switch (at) {
     case 'GET /api/system/status': return status();
-    case 'GET /api/system/devices': return { devices };
+    case 'GET /api/system/devices': return { devices: [...devices, ...devices6] };
     case 'GET /api/system/rules': return { path: '/data/mi-singbox/custom_rules.conf', lines: rules };
     case 'PUT /api/system/rules': rules = (await body(req)).lines; return { path: '/data/mi-singbox/custom_rules.conf', lines: rules };
     case 'POST /api/system/update': await wait(1400); return { ok: true, output: '已下载配置\n校验通过\n已热重载', duration_ms: 1384 };

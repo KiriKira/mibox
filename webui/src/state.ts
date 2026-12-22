@@ -1,5 +1,6 @@
 // State shared between pages. Pages come and go; this stays.
 import { apiFetch, type DeviceRecord, type PendingRule, type ProxyInfo, type SystemStatus } from './api';
+import { type Device, indexDevices } from './lib/devices';
 import { poll, stream, whileVisible } from './lib/live';
 import { createStore } from './lib/store';
 
@@ -7,8 +8,8 @@ export const status = createStore<SystemStatus | null>(null);
 /** Why the core cannot be reached, or null while it can. */
 export const offline = createStore<string | null>(null);
 export const proxies = createStore<Record<string, ProxyInfo> | null>(null);
-/** Device names by IP, taken from the router's DHCP leases. */
-export const devices = createStore<ReadonlyMap<string, DeviceRecord>>(new Map());
+/** Devices by address, IPv4 and IPv6. */
+export const devices = createStore<ReadonlyMap<string, Device>>(new Map());
 export const pendingRule = createStore<PendingRule | null>(null);
 
 export interface Toast {
@@ -49,7 +50,7 @@ export function startStatus(): () => void {
       (e) => offline.set(e.message)
     ),
     poll<{ devices: DeviceRecord[] }>('/api/system/devices', 60000, (res) => {
-      devices.set(new Map((res.devices || []).map((d) => [d.ip, d])));
+      devices.set(indexDevices(res.devices || []));
     }),
   ];
   return () => stops.forEach((stop) => stop());

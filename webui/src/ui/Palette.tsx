@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import { groupsOf } from '../lib/proxies';
 import { useStore } from '../lib/store';
 import { go, PAGES } from '../route';
+import { deviceQuery } from '../lib/devices';
 import { devices, modeLabel, proxies, refreshProxies, reloadCore, selectNode, setMode, status, updateSubscription } from '../state';
 import { cycleTheme, THEME_LABELS, themeChoice } from '../theme';
 import { Dialog } from './controls';
@@ -60,7 +61,8 @@ export function Palette({ open, onClose }: { open: boolean; onClose: () => void 
       }
     }
     for (const d of names.values()) {
-      list.push({ id: `device:${d.ip}`, kind: '设备', label: d.name || d.ip, hint: d.ip, words: `${d.ip} ${d.mac}`, run: () => go('connections', d.ip) });
+      if (d.ip !== d.primary) continue;
+      list.push({ id: `device:${d.ip}`, kind: '设备', label: d.name || d.ip, hint: d.ip, words: `${d.ip} ${d.mac}`, run: () => go('connections', deviceQuery(names, d.ip)) });
     }
     return list;
   }, [open, s, all, names, choice]);

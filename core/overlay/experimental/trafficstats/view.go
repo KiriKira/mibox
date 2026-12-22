@@ -110,7 +110,9 @@ func (s *Service) pastViewLocked(rangeParam, cutoff, today string) *pastView {
 		v.lastUsed = time.Now()
 		return v
 	}
-	s.frozenBefore = today
+	// Only ever forward: after the clock steps back (no RTC, first NTP sync) an older view may
+	// still be read without a lock, so the records it shares must stay copy on write.
+	s.frozenBefore = max(s.frozenBefore, today)
 	v := &pastView{
 		cutoff: cutoff, today: today, rev: s.pastRev, lastUsed: time.Now(),
 		nodes:   make(map[string]*NodeRecord),
@@ -175,9 +177,8 @@ func (s *Service) aggregate(rangeParam string) *aggregatedView {
 
 	s.mu.Lock()
 	view.past = s.pastViewLocked(rangeParam, s.dateCutoff(rangeParam, now), today)
-	hasToday := s.days[today] != nil
-	if hasToday {
-		view.current = copyBucket(s.days[today])
+	if bucket := s.days[today]; bucket != nil {
+		view.current = copyBucket(bucket)
 	} else {
 		view.current = newDayBucket(today)
 	}
@@ -204,16 +205,15 @@ func (s *Service) aggregate(rangeParam string) *aggregatedView {
 			if up == 0 && down == 0 {
 				continue
 			}
-			hasToday = true
 			point.add(isProxiedOutbound(meta.OutboundType), up, down, 1)
 			view.current.record(ts, meta, up, down)
 		}
 	}
 
+	// Always ends with today, even at zero: the dashboard must not take the last day that
+	// saw traffic for today, and only the router knows which date that is.
 	view.daily = append(make([]DailyPoint, 0, len(view.past.daily)+1), view.past.daily...)
-	if hasToday {
-		view.daily = append(view.daily, point)
-	}
+	view.daily = append(view.daily, point)
 	return view
 }
 

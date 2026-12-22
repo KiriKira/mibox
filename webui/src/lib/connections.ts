@@ -19,7 +19,8 @@ export interface ConnRow {
   downRate: number;
   startedAt: number;
   closed: boolean;
-  /** Lower-case text the search looks through. */
+  /** Lower-case text the search looks through: the connection itself, then with its device. */
+  source: string;
   text: string;
 }
 
@@ -36,11 +37,12 @@ export class ConnTable {
       const rate = (current: number, before: number) =>
         prev && seconds > 0 ? Math.max(0, current - before) / seconds : 0;
       const base = prev ?? describe(c);
-      const device = names.get(base.ip)?.name || base.ip;
+      const known = names.get(base.ip);
+      const device = known?.name || base.ip;
       next.set(c.id, {
         ...base,
         device,
-        text: device === base.device ? base.text : `${base.text} ${device.toLowerCase()}`,
+        text: known ? `${base.source} ${known.name.toLowerCase()} ${known.mac}` : base.source,
         up: c.upload,
         down: c.download,
         upRate: rate(c.upload, prev?.up ?? 0),
@@ -59,6 +61,8 @@ function describe(c: ConnectionItem): ConnRow {
   const domain = (m.host || '').trim();
   const host = domain || m.destinationIP || '';
   const leaf = chains[0] || '';
+  const source =
+    `${host}:${m.destinationPort} ${m.destinationIP} ${m.sourceIP} ${chains.join(' ')} ${c.rule} ${m.network}`.toLowerCase();
   return {
     id: c.id,
     host,
@@ -77,7 +81,8 @@ function describe(c: ConnectionItem): ConnRow {
     downRate: 0,
     startedAt: Date.parse(c.start) || 0,
     closed: false,
-    text: `${host}:${m.destinationPort} ${m.destinationIP} ${m.sourceIP} ${chains.join(' ')} ${c.rule} ${m.network}`.toLowerCase(),
+    source,
+    text: source,
   };
 }
 

@@ -1,12 +1,9 @@
 package trafficstats
 
 import (
-	"bufio"
 	"net/http"
 	"net/netip"
-	"os"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -16,10 +13,7 @@ import (
 	"github.com/go-chi/render"
 )
 
-const (
-	defaultLeasesPath = "/tmp/dhcp.leases"
-	maxFlowPairs      = 2048
-)
+const maxFlowPairs = 2048
 
 type flowKey struct {
 	client netip.Addr
@@ -129,40 +123,4 @@ func (s *Service) handleFlows(w http.ResponseWriter, r *http.Request) {
 		"active_connections": active,
 		"flows":              flows,
 	})
-}
-
-type DeviceRecord struct {
-	IP   string `json:"ip"`
-	MAC  string `json:"mac"`
-	Name string `json:"name"`
-}
-
-// readLeases parses dnsmasq leases: "<expiry> <mac> <ip> <hostname|*> <client-id>".
-func readLeases(path string) []DeviceRecord {
-	devices := []DeviceRecord{}
-	f, err := os.Open(path)
-	if err != nil {
-		return devices
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 4 {
-			continue
-		}
-		if _, err := netip.ParseAddr(fields[2]); err != nil {
-			continue
-		}
-		name := fields[3]
-		if name == "*" {
-			name = ""
-		}
-		devices = append(devices, DeviceRecord{IP: fields[2], MAC: fields[1], Name: name})
-	}
-	return devices
-}
-
-func (s *Service) handleDevices(w http.ResponseWriter, r *http.Request) {
-	render.JSON(w, r, render.M{"devices": readLeases(s.leasesPath)})
 }

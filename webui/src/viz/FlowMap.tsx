@@ -11,6 +11,7 @@ import {
   Roster,
   type Slot,
 } from '../lib/flow';
+import { type Device, deviceQuery } from '../lib/devices';
 import { poll, useLive } from '../lib/live';
 import { useStore } from '../lib/store';
 import { deviceName, devices } from '../state';
@@ -29,12 +30,10 @@ class FlowModel {
   private clients = new Roster(compareAddress);
   rates: FlowRate[] = [];
 
-  push(snap: FlowSnapshot): void {
-    this.rates = this.tracker.push(snap);
+  push(snap: FlowSnapshot, names: ReadonlyMap<string, Device>): void {
+    const primary = (ip: string) => names.get(ip)?.primary ?? ip;
+    this.rates = this.tracker.push(snap).map((r) => ({ ...r, client: primary(r.client) }));
     for (const r of this.rates) this.proxied.set(r.node, r.proxied);
-  }
-
-  pick(limit: number): [nodes: string[], clients: string[]] {
     const sum = (key: 'node' | 'client') => {
       const map = new Map<string, { rate: number; connections: number }>();
       for (const r of this.rates) {
@@ -45,7 +44,13 @@ class FlowModel {
       }
       return map;
     };
-    return [this.nodes.pick(sum('node'), limit), this.clients.pick(sum('client'), limit)];
+    this.nodes.update(sum('node'), this.tracker.elapsed);
+    this.clients.rename(primary);
+    this.clients.update(sum('client'), this.tracker.elapsed);
+  }
+
+  pick(limit: number): [nodes: string[], clients: string[]] {
+    return [this.nodes.pick(limit), this.clients.pick(limit)];
   }
 }
 
@@ -89,7 +94,7 @@ export function FlowMap({ onPick }: { onPick: (query: string) => void }) {
         '/api/stats/flows',
         1000,
         (snap) => {
-          model.push(snap);
+          model.push(snap, devices.get());
           setProblem('');
           arrange();
         },
@@ -136,7 +141,7 @@ export function FlowMap({ onPick }: { onPick: (query: string) => void }) {
         <button
           type="button"
           disabled={other}
-          onClick={() => onPick(slot.id)}
+          onClick={() => onPick(side === 'client' ? deviceQuery(names, slot.id) : slot.id)}
           onMouseEnter={() => setFocus(here)}
           onMouseLeave={() => setFocus(null)}
           onFocus={() => setFocus(here)}

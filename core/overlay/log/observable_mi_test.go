@@ -46,6 +46,20 @@ func TestLogOnlyRendersForAnAudience(t *testing.T) {
 	if probe.calls != 1 {
 		t.Fatal("kept rendering after the last subscriber left")
 	}
+
+	// Leaving twice must not make the next viewer invisible.
+	factory.UnSubscribe(subscription)
+	subscription, _, err = factory.Subscribe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer factory.UnSubscribe(subscription)
+	logger.Debug("match ", probe)
+	select {
+	case <-subscription:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscriber got nothing after an earlier one left twice")
+	}
 }
 
 func BenchmarkDebugWithoutSubscribers(b *testing.B) {

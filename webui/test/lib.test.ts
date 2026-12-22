@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { formatAge, formatBytes, formatDuration, splitBytes } from '../src/lib/format.ts';
 import { compareAddress, FlowTracker, layoutFlows, OTHER, Roster, type FlowRate, type FlowRow } from '../src/lib/flow.ts';
+import { deviceQuery, indexDevices } from '../src/lib/devices.ts';
 import { ConnTable, holdOrder, selectRows } from '../src/lib/connections.ts';
 import { composeRule, FALLBACK_RULESETS, isDomainHost, parseRuleLine, pickTargetOutbound, searchRulesets, toggleRule } from '../src/lib/rules.ts';
 
@@ -81,18 +82,45 @@ test('entries without a slot fold into one, placed last', () => {
 test('roster keeps a quiet device for a while and never reorders', () => {
   const r = new Roster(compareAddress);
   const live = (o: Record<string, number>) => new Map(Object.entries(o).map(([k, v]) => [k, { rate: v, connections: 0 }]));
-  assert.deepEqual(r.pick(live({ '10.0.0.10': 5000, '10.0.0.9': 100 }), 2), ['10.0.0.9', '10.0.0.10']);
-  assert.deepEqual(r.pick(live({ '10.0.0.9': 9000 }), 2), ['10.0.0.9', '10.0.0.10']);
-  let shown: string[] = [];
-  for (let i = 0; i < 400; i++) shown = r.pick(live({ '10.0.0.9': 9000 }), 2);
-  assert.deepEqual(shown, ['10.0.0.9']);
+  const step = (o: Record<string, number>, seconds = 1) => (r.update(live(o), seconds), r.pick(2));
+  assert.deepEqual(step({ '10.0.0.10': 5000, '10.0.0.9': 100 }), ['10.0.0.9', '10.0.0.10']);
+  assert.deepEqual(step({ '10.0.0.9': 9000 }), ['10.0.0.9', '10.0.0.10']);
+  for (let i = 0; i < 1000; i++) r.pick(2);
+  assert.deepEqual(r.pick(2), ['10.0.0.9', '10.0.0.10'], 'resizing the window ages nobody');
+  assert.deepEqual(step({ '10.0.0.9': 9000 }, 400), ['10.0.0.9'], 'time does');
+});
+
+test('a device keeps one slot whatever address it uses', () => {
+  const names = indexDevices([
+    { ip: '10.0.0.2', mac: 'aa:01', name: 'iPhone' }, { ip: '10.0.0.3', mac: 'aa:02', name: '' },
+    { ip: 'fd00::2', mac: 'aa:01', name: 'iPhone' }, { ip: 'fd00::9', mac: '', name: 'PS5' },
+  ]);
+  assert.deepEqual([...names.values()].map((d) => d.primary), ['10.0.0.2', '10.0.0.3', '10.0.0.2', 'fd00::9']);
+  assert.equal(deviceQuery(names, '10.0.0.2'), 'aa:01');
+  assert.equal(deviceQuery(names, '10.0.0.3'), '10.0.0.3');
+  assert.equal(deviceQuery(names, 'fd00::9'), 'fd00::9');
+  const r = new Roster(compareAddress);
+  r.update(new Map([['fd00::2', { rate: 900, connections: 1 }], ['10.0.0.3', { rate: 10, connections: 1 }]]), 1);
+  r.pick(5);
+  r.rename((ip) => names.get(ip)?.primary ?? ip);
+  assert.deepEqual(r.pick(5), ['10.0.0.2', '10.0.0.3'], 'no idle ghost of the old address');
+});
+
+test('connections: a device is found by MAC, under all its addresses', () => {
+  const t = new ConnTable();
+  const six = conn('b');
+  six.metadata = { ...six.metadata, sourceIP: 'fd00::2' };
+  const known = indexDevices([{ ip: '10.0.0.2', mac: 'aa:01', name: 'iPhone' }, { ip: 'fd00::2', mac: 'aa:01', name: 'iPhone' }]);
+  const push = (map: typeof known, now: number) => t.push({ connections: [conn('a'), six] } as never, map, now);
+  assert.equal(selectRows(push(new Map(), 1), 'aa:01', 'all', 'time').length, 0);
+  for (const now of [2, 3]) assert.equal(selectRows(push(known, now), 'aa:01', 'all', 'time').length, 2);
 });
 
 const conn = (id: string, over: Record<string, unknown> = {}) => ({
   id, upload: 0, download: 0, start: '2026-01-01T00:00:00Z', chains: ['香港 01', '🚀 节点选择'], rule: 'r',
   metadata: { network: 'tcp', type: 'x', sourceIP: '10.0.0.2', sourcePort: '1', destinationIP: '1.1.1.1', destinationPort: '443', host: `${id}.com` }, ...over,
 });
-const names = new Map([['10.0.0.2', { ip: '10.0.0.2', mac: 'm', name: 'iPhone' }]]);
+const names = indexDevices([{ ip: '10.0.0.2', mac: 'm', name: 'iPhone' }]);
 
 test('connections: speed, search by device name, scope and sorting', () => {
   const t = new ConnTable();

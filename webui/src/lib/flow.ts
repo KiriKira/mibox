@@ -34,6 +34,9 @@ export class FlowTracker {
   private time = 0;
   private base = new Map<string, [up: number, down: number]>();
 
+  /** Seconds between the last two snapshots. */
+  elapsed = 0;
+
   push(snap: FlowSnapshot): FlowRate[] {
     const fresh = snap.epoch !== this.epoch;
     if (fresh) this.base.clear();
@@ -55,6 +58,7 @@ export class FlowTracker {
         down: measurable ? Math.max(0, row.download - down0) / seconds : 0,
       };
     });
+    this.elapsed = this.time ? Math.max(0, seconds) : 0;
     this.epoch = snap.epoch;
     this.time = snap.time_ms;
     return rates;
@@ -109,7 +113,8 @@ export class Roster {
     this.order = order;
   }
 
-  pick(live: Map<string, { rate: number; connections: number }>, limit: number, seconds = 1): string[] {
+  /** New rates, `seconds` after the previous ones. */
+  update(live: Map<string, { rate: number; connections: number }>, seconds: number): void {
     const keep = Math.exp(-seconds / 20);
     for (const id of new Set([...this.scores.keys(), ...live.keys()])) {
       const now = live.get(id);
@@ -119,6 +124,21 @@ export class Roster {
       if (score < 1 && target === 0) this.scores.delete(id);
       else this.scores.set(id, score);
     }
+  }
+
+  /** Entries that turned out to be another one, e.g. an IPv6 address of a known device. */
+  rename(to: (id: string) => string): void {
+    for (const [id, score] of [...this.scores]) {
+      const next = to(id);
+      if (next === id) continue;
+      this.scores.delete(id);
+      this.scores.set(next, Math.max(score, this.scores.get(next) ?? 0));
+      if (this.shown.delete(id)) this.shown.add(next);
+    }
+  }
+
+  /** Does not age anything, so it is safe to call on every resize. */
+  pick(limit: number): string[] {
     const weight = (id: string) => (this.scores.get(id) ?? 0) * (this.shown.has(id) ? 1.5 : 1);
     // Folding a single entry would hide its name without saving any room.
     const room = this.scores.size === limit + 1 ? limit + 1 : limit;

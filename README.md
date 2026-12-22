@@ -47,7 +47,7 @@ cd worker && npm test
 |---|---|
 | `GET /api/stats/flows` | 设备与节点之间的累计字节数（单调递增，仅在内存中），两次轮询相减得到实时速率；`epoch` 变化表示计数器已归零 |
 | `GET /api/stats/dashboard?range=&scope=&sort=&limit=&q=` | 一次返回汇总、节点、目标、设备，代替原来的四个请求 |
-| `GET /api/system/devices` | 从 `/tmp/dhcp.leases` 读取的设备名 |
+| `GET /api/system/devices` | 设备的地址、MAC 和名字：DHCPv4 租约、odhcpd 的 DHCPv6 主机名，再按 MAC 从邻居表补上 SLAAC 地址 |
 
 面板依赖这些接口，请用 `install.sh` 同时更新内核和面板。
 

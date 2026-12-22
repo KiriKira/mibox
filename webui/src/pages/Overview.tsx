@@ -37,7 +37,7 @@ export function Overview() {
   useLive(() => startSpeed(), []);
   useLive(() => poll<StatsSummary>('/api/stats/summary?range=7d', 10000, setWeek), [s?.stats_enabled]);
 
-  const today = week?.daily.at(-1);
+  const today = week?.daily.at(-1); // the core always ends the list with its own today
   const proxied = today ? today.proxied_upload + today.proxied_download : 0;
   const direct = today ? today.direct_upload + today.direct_download : 0;
 

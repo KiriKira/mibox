@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -238,15 +239,95 @@ func TestFlowCountersAreMonotonic(t *testing.T) {
 	}
 }
 
-func TestReadLeases(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "dhcp.leases")
-	_ = os.WriteFile(p, []byte("1766400000 aa:bb:cc:dd:ee:01 192.168.31.10 MacBook-Pro 01:aa\n1766400000 aa:bb:cc:dd:ee:02 192.168.31.11 * *\nduid 00:01\n"), 0o644)
-	want := []DeviceRecord{{"192.168.31.10", "aa:bb:cc:dd:ee:01", "MacBook-Pro"}, {"192.168.31.11", "aa:bb:cc:dd:ee:02", ""}}
-	if got := readLeases(p); !reflect.DeepEqual(got, want) {
+func TestDevices(t *testing.T) {
+	dir := t.TempDir()
+	addr := netip.MustParseAddr
+	src := nameSources{
+		leases: filepath.Join(dir, "dhcp.leases"),
+		hosts:  filepath.Join(dir, "odhcpd*"),
+		neighbours: func() map[netip.Addr]string {
+			return map[netip.Addr]string{
+				addr("2001:db8::a1"): "aa:bb:cc:dd:ee:01", // SLAAC, in no lease at all
+				addr("2001:db8::20"): "aa:bb:cc:dd:ee:02",
+				addr("2001:db8::99"): "aa:bb:cc:dd:ee:99", // not one of ours, e.g. upstream
+			}
+		},
+	}
+	if got := src.devices(); got == nil || len(got) != 0 {
+		t.Fatalf("missing files: %+v", got)
+	}
+	_ = os.WriteFile(src.leases, []byte("1766400000 AA:bb:cc:dd:ee:01 192.168.31.10 MacBook-Pro 01:aa\n1766400000 aa:bb:cc:dd:ee:02 192.168.31.11 * *\nduid 00:01\n"), 0o644)
+	// OpenWrt 24.10 writes one file with comments, later releases one per interface.
+	_ = os.WriteFile(filepath.Join(dir, "odhcpd"), []byte("# br-lan 0001 1 NAS 1766400000 20 128 2001:db8::20/128\n2001:db8::20\tNAS.lan\tNAS\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "odhcpd.hosts.lan"), []byte("2001:db8::20\tNAS\n2001:db8::30\tPS5\n"), 0o644)
+	want := []DeviceRecord{
+		{"192.168.31.10", "aa:bb:cc:dd:ee:01", "MacBook-Pro"},
+		{"192.168.31.11", "aa:bb:cc:dd:ee:02", "NAS"},
+		{"2001:db8::20", "aa:bb:cc:dd:ee:02", "NAS"},
+		{"2001:db8::30", "", "PS5"},
+		{"2001:db8::a1", "aa:bb:cc:dd:ee:01", "MacBook-Pro"},
+	}
+	if got := src.devices(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v", got)
 	}
-	if got := readLeases(p + ".missing"); got == nil || len(got) != 0 {
-		t.Fatalf("missing file: %+v", got)
+}
+
+// Run with -race: a view handed out before the clock stepped back keeps being read while
+// that same day, now "today" again, is written to.
+func TestClockSteppingBackKeepsSharedRecordsIntact(t *testing.T) {
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.Local)
+	yesterday := now.AddDate(0, 0, -1)
+	svc := newTestService(t, &now)
+	r := rand.New(rand.NewSource(3))
+	for i := 0; i < 500; i++ {
+		svc.closeRandom(r, yesterday)
+	}
+	old := svc.aggregate("7d").past
+	before := make(map[string]TargetRecord, len(old.targets))
+	for k, v := range old.targets {
+		before[k] = *v
+	}
+	now = yesterday
+	svc.aggregate("7d")
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			svc.closeRandom(r, now)
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		for k, v := range old.targets {
+			if *v != before[k] {
+				t.Errorf("%s changed under a reader", k)
+			}
+		}
+	}
+	wg.Wait()
+	want := bruteTargets(svc, "")
+	total, got := svc.aggregate("7d").topTargets(targetQuery{scope: "all", limit: 2000})
+	if total != len(want) {
+		t.Fatalf("total %d, want %d", total, len(want))
+	}
+	for _, v := range got {
+		if w := want[targetKey(v.Target, v.Proxied)]; !reflect.DeepEqual(w, *v) {
+			t.Fatalf("got %+v want %+v", *v, w)
+		}
+	}
+}
+
+func TestDailyEndsWithToday(t *testing.T) {
+	now := time.Date(2026, 12, 9, 23, 0, 0, 0, time.Local)
+	svc := newTestService(t, &now)
+	svc.closeRandom(rand.New(rand.NewSource(1)), now)
+	now = now.Add(2 * time.Hour)
+	for _, enabled := range []bool{true, false} {
+		svc.enabled.Store(enabled)
+		daily := svc.aggregate("7d").daily
+		if len(daily) != 2 || daily[0].Date != "2026-12-09" || daily[0].Connections != 1 || daily[1] != (DailyPoint{Date: "2026-12-10"}) {
+			t.Fatalf("enabled=%v: %+v", enabled, daily)
+		}
 	}
 }
 

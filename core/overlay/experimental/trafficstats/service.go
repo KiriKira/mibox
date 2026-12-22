@@ -120,9 +120,9 @@ type Service struct {
 	rulesMu  sync.Mutex
 	nowFunc  func() time.Time
 
-	flows      flowTable
-	leasesPath string
-	buildTags  string
+	flows     flowTable
+	names     nameSources
+	buildTags string
 }
 
 func NewService(
@@ -164,7 +164,7 @@ func NewService(
 		flushedConns:     make(map[uuid.UUID]struct{}),
 		startedAt:        time.Now(),
 		nowFunc:          time.Now,
-		leasesPath:       defaultLeasesPath,
+		names:            defaultNameSources,
 		buildTags:        readBuildTags(),
 	}
 	s.enabled.Store(cfg.Enabled)

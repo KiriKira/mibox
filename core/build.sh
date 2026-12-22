@@ -39,6 +39,7 @@ tar -C "$UPSTREAM_DIR" --exclude='.git' -cf - . | tar -C "$BUILD_DIR" -xf -
 
 echo "==> Applying mi-singbox overlay & patches..."
 python3 "$SCRIPT_DIR/apply_patches.py" "$BUILD_DIR"
+python3 "$SCRIPT_DIR/apply_patches.py" "$BUILD_DIR" >/dev/null # applying them again must be harmless
 
 if [ "${SLIM:-1}" = "1" ]; then
   echo "==> Cutting code this router never runs (SLIM=0 to keep it)..."
