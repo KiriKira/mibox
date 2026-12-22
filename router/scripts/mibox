@@ -462,6 +462,8 @@ tui_fw_tune_menu() {
     echo "  3) 切换 CPU 策略 (performance / ondemand)"
     echo "  4) 修改直连 IP 拦截端口列表（输入 all 为全端口）"
     echo "  5) 一键代理速度与延迟自检"
+    if [ "${NODE_PREFER_IPV6:-0}" = "1" ]; then node_v6="开"; else node_v6="关"; fi
+    echo "  6) 切换代理节点优先走 IPv6（当前: ${node_v6}，需要宽带有可用的 IPv6）"
     printf "  请选择 [0 返回]: "
     read -r ch
     case "$ch" in
@@ -480,15 +482,32 @@ tui_fw_tune_menu() {
         4)
             printf "  输入端口列表（逗号分隔，输入 all 为全端口）: "
             read -r ports
-            if [ "$ports" = "all" ]; then
-                set_env_kv COMMON_PORTS ""
-            elif [ -n "$ports" ]; then
-                set_env_kv COMMON_PORTS "$ports"
+            ports="$(printf '%s' "$ports" | sed 's/，/,/g' | tr -d '[:space:]')"
+            case "$ports" in
+                "") return 0 ;;
+                all) set_env_kv COMMON_PORTS "" ;;
+                *[!0-9,]*) echo "  端口只能是数字，用逗号分隔。"; pause_key; return 0 ;;
+                *[0-9]*) set_env_kv COMMON_PORTS "$ports" ;;
+                *) return 0 ;;
+            esac
+            # eBPF 模式的端口列表在 sing-box 配置里，要重新生成配置并热重载（update.sh 也会刷新防火墙）
+            if [ "$(resolve_proxy_mode)" = "ebpf" ]; then
+                "$UPD" || echo "  更新配置失败，新的端口列表要等下次更新成功后才生效。"
+            else
+                "$FW" restart
             fi
-            "$FW" restart
             pause_key
             ;;
         5) cmd_bench; pause_key ;;
+        6)
+            if [ "${NODE_PREFER_IPV6:-0}" = "1" ]; then
+                set_env_kv NODE_PREFER_IPV6 "0"
+            else
+                set_env_kv NODE_PREFER_IPV6 "1"
+            fi
+            "$UPD" || echo "  更新配置失败，设置已保存，下次更新成功后生效。"
+            pause_key
+            ;;
     esac
 }
 

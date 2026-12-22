@@ -1,7 +1,15 @@
 diff --git a/api.go b/api.go
 --- a/api.go
 +++ b/api.go
-@@ -592,6 +592,9 @@ func (b *SharedPacketRewriteBackend) MapCapacity() SharedPacketRewriteMapCapacit
+@@ -20,6 +20,7 @@ type (
+ 	ActionScope                    = core.ActionScope
+ 	CIDRDecision                   = core.CIDRDecision
+ 	PortDecision                   = core.PortDecision
++	PortMatch                      = core.PortMatch
+ 	UIDDecision                    = core.UIDDecision
+ 	MACDecision                    = core.MACDecision
+ 	MACAddress                     = core.MACAddress
+@@ -592,6 +593,9 @@ func (b *SharedPacketRewriteBackend) MapCapacity() SharedPacketRewriteMapCapacit
  func (b *SharedPacketRewriteBackend) KnownFlowUsage() MapUsage {
  	return core.UnwrapSharedPacketRewriteBackend(b).KnownFlowUsage()
  }
@@ -11,6 +19,106 @@ diff --git a/api.go b/api.go
  func (b *SharedPacketRewriteBackend) RequestMaintenance() {
  	core.UnwrapSharedPacketRewriteBackend(b).RequestMaintenance()
  }
+diff --git a/internal/core/decision.go b/internal/core/decision.go
+--- a/internal/core/decision.go
++++ b/internal/core/decision.go
+@@ -47,6 +47,12 @@ type PortDecision struct {
+ 	AfterSelectors bool
+ }
+ 
++// PortMatch is a protocol/port match without an action of its own.
++type PortMatch struct {
++	Protocol uint8
++	Port     uint16
++}
++
+ // UIDDecision is a UID range match with an already compiled final action.
+ type UIDDecision struct {
+ 	Start  uint32
+@@ -73,6 +79,12 @@ type ActionScope struct {
+ 	SourceMAC       []MACDecision
+ 	DestinationCIDR []CIDRDecision
+ 	DestinationPort []PortDecision
++	// SelectedPort, when not empty, passes every destination port that neither
++	// it nor DestinationPort names. A selected port is still subject to all the
++	// other decisions. Destination interception takes precedence, so an
++	// intercepted prefix is intercepted on every port. Only the shared
++	// packet-rewrite data plane supports it.
++	SelectedPort []PortMatch
+ }
+ 
+ // ActionPolicy is the policy input for the action-only API. The caller owns
+diff --git a/internal/core/policy_compiler.go b/internal/core/policy_compiler.go
+--- a/internal/core/policy_compiler.go
++++ b/internal/core/policy_compiler.go
+@@ -26,6 +26,7 @@ type CompiledPolicy struct {
+ 	excludeSourceMAC        []MACAddress
+ 	localBypassPortEntries  []compiledPortDecision
+ 	sharedBypassPortEntries []compiledPortDecision
++	sharedSelectedPortsOnly bool
+ 	localInitialBypass      dualStackCIDRPrefixes
+ 	sharedInitialBypass     dualStackCIDRPrefixes
+ }
+@@ -39,10 +40,11 @@ const (
+ 	portActionPass           uint8 = 1
+ 	portActionIntercept      uint8 = 2
+ 	portActionAfterSelectors uint8 = 4
++	portActionSelected       uint8 = 8
+ )
+ 
+ func CompileActionPolicy(config ActionPolicy) (CompiledPolicy, error) {
+-	if len(config.Local.SourceCIDR)+len(config.Local.SourceMAC) != 0 || len(config.Shared.UID) != 0 {
++	if len(config.Local.SourceCIDR)+len(config.Local.SourceMAC) != 0 || len(config.Shared.UID)+len(config.Local.SelectedPort) != 0 {
+ 		return CompiledPolicy{}, E.New("unsupported eBPF policy selector scope")
+ 	}
+ 	local, err := compileActionScope(config.Local, "local")
+@@ -61,7 +63,8 @@ func CompileActionPolicy(config ActionPolicy) (CompiledPolicy, error) {
+ 		includeSource: shared.includeSource, excludeSource: shared.excludeSource,
+ 		includeSourceMAC: shared.includeSourceMAC, excludeSourceMAC: shared.excludeSourceMAC,
+ 		localBypassPortEntries: local.ports, sharedBypassPortEntries: shared.ports,
+-		localInitialBypass: local.bypass, sharedInitialBypass: shared.bypass,
++		sharedSelectedPortsOnly: len(config.Shared.SelectedPort) != 0,
++		localInitialBypass:      local.bypass, sharedInitialBypass: shared.bypass,
+ 	}, nil
+ }
+ 
+@@ -150,6 +153,15 @@ func compileActionScope(scope ActionScope, name string) (compiledActionScope, er
+ 		}
+ 		ports[key] = action
+ 	}
++	for _, match := range scope.SelectedPort {
++		if match.Port == 0 || (match.Protocol != ProtocolTCP && match.Protocol != ProtocolUDP) {
++			return result, E.New("invalid ", name, " selected port")
++		}
++		key := tcPortKey{Protocol: match.Protocol, Port: match.Port}
++		if _, decided := ports[key]; !decided {
++			ports[key] = portActionSelected
++		}
++	}
+ 	for key, action := range ports {
+ 		result.ports = append(result.ports, compiledPortDecision{key, action})
+ 	}
+diff --git a/internal/core/policy_vector.go b/internal/core/policy_vector.go
+--- a/internal/core/policy_vector.go
++++ b/internal/core/policy_vector.go
+@@ -16,6 +16,7 @@ type policyVector struct {
+ 	SharedDefaultBypass bool
+ 	LocalBypassPort     bool
+ 	SharedBypassPort    bool
++	SelectedPortsOnly   bool
+ 	BypassIPv4          bool
+ 	BypassIPv6          bool
+ 	SharedBypassIPv4    bool
+@@ -197,6 +198,9 @@ func (v policyVector) sharedFlags() uint32 {
+ 	if v.BypassFlowCache {
+ 		flags |= sharedPacketRewriteFlagBypassFlowCache
+ 	}
++	if v.SelectedPortsOnly {
++		flags |= sharedPacketRewriteFlagSelectedPortsOnly
++	}
+ 	if v.ForceInterceptIPv4 {
+ 		flags |= sharedPacketRewriteFlagForceInterceptIPv4
+ 	}
 diff --git a/internal/core/shared_network_abi.go b/internal/core/shared_network_abi.go
 --- a/internal/core/shared_network_abi.go
 +++ b/internal/core/shared_network_abi.go
@@ -30,6 +138,15 @@ diff --git a/internal/core/shared_network_abi.go b/internal/core/shared_network_
  func sharedNetworkUDPTimeoutSeconds(timeout time.Duration) (uint32, error) {
  	if timeout < minEBPFUDPTimeout {
  		return 0, E.New("invalid shared packet-rewrite UDP timeout: ", timeout)
+@@ -151,7 +158,7 @@ const (
+ 	sharedPacketRewriteFlagExcludeSourceMAC
+ 	sharedPacketRewriteFlagDefaultBypass
+ 	sharedPacketRewriteFlagBypassFlowCache
+-	_
++	sharedPacketRewriteFlagSelectedPortsOnly
+ 	sharedPacketRewriteFlagForceInterceptIPv4
+ 	sharedPacketRewriteFlagForceInterceptIPv6
+ )
 diff --git a/internal/core/shared_network_backend.go b/internal/core/shared_network_backend.go
 --- a/internal/core/shared_network_backend.go
 +++ b/internal/core/shared_network_backend.go
@@ -41,7 +158,15 @@ diff --git a/internal/core/shared_network_backend.go b/internal/core/shared_netw
  	flowReleases        map[SharedPacketRewriteFlowHandle]sharedTCPFlowRelease
  	flowReleaseDeadline time.Time
  	flowWake            chan struct{}
-@@ -377,10 +378,13 @@ func (b *SharedPacketRewriteBackend) Enable() error {
+@@ -192,6 +193,7 @@ func PrepareSharedPacketRewrite(config SharedPacketRewriteConfig) (*SharedPacket
+ 		EnableIPv4:          redirectIPv4.IsValid(),
+ 		EnableSharedIPv6:    redirectIPv6.IsValid(),
+ 		SharedDefaultBypass: policy.sharedDefaultBypass,
++		SelectedPortsOnly:   policy.sharedSelectedPortsOnly,
+ 		IncludeSource:       len(policy.includeSource.ipv4)+len(policy.includeSource.ipv6) > 0,
+ 		ExcludeSource:       len(policy.excludeSource.ipv4)+len(policy.excludeSource.ipv6) > 0,
+ 		IncludeSourceMAC:    len(policy.includeSourceMAC) > 0,
+@@ -377,10 +379,13 @@ func (b *SharedPacketRewriteBackend) Enable() error {
  	if err := b.requireUsableLocked(); err != nil {
  		return err
  	}
@@ -57,7 +182,7 @@ diff --git a/internal/core/shared_network_backend.go b/internal/core/shared_netw
  		return err
  	}
  	return nil
-@@ -492,6 +496,18 @@ func (b *SharedPacketRewriteBackend) KnownFlowUsage() MapUsage {
+@@ -492,6 +497,18 @@ func (b *SharedPacketRewriteBackend) KnownFlowUsage() MapUsage {
  	}
  }
  
@@ -139,7 +264,15 @@ diff --git a/internal/core/shared_network_policy_runtime.go b/internal/core/shar
 diff --git a/internal/core/shared_network_test.go b/internal/core/shared_network_test.go
 --- a/internal/core/shared_network_test.go
 +++ b/internal/core/shared_network_test.go
-@@ -57,7 +57,7 @@ func TestSharedNetworkCloseClearsFlowBookkeeping(t *testing.T) {
+@@ -4,6 +4,7 @@ package core
+ 
+ import (
+ 	"net/netip"
++	"slices"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -57,7 +58,7 @@ func TestSharedNetworkCloseClearsFlowBookkeeping(t *testing.T) {
  }
  
  func TestSharedNetworkABI(t *testing.T) {
@@ -148,6 +281,51 @@ diff --git a/internal/core/shared_network_test.go b/internal/core/shared_network
  		t.Fatalf("unexpected shared-network control size: %d", size)
  	}
  	if size := unsafe.Sizeof(sharedNetworkListenerKey{}); size != 40 {
+@@ -288,3 +289,34 @@ func TestSharedPacketRewriteBackendRequiresRebuild(t *testing.T) {
+ 		t.Fatal("a nil backend reports that it requires a rebuild")
+ 	}
+ }
++
++func TestSharedSelectedPorts(t *testing.T) {
++	policy, err := CompileActionPolicy(ActionPolicy{Shared: ActionScope{
++		Default:         DecisionIntercept,
++		DestinationPort: []PortDecision{{Protocol: ProtocolUDP, Port: 53, Action: DecisionIntercept}, {Protocol: ProtocolUDP, Port: 3478, Action: DecisionPass}},
++		SelectedPort:    []PortMatch{{ProtocolTCP, 443}, {ProtocolUDP, 53}, {ProtocolUDP, 3478}},
++	}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := []compiledPortDecision{ // a decision of its own beats being selected
++		{tcPortKey{Protocol: ProtocolTCP, Port: 443}, portActionSelected},
++		{tcPortKey{Protocol: ProtocolUDP, Port: 53}, portActionIntercept},
++		{tcPortKey{Protocol: ProtocolUDP, Port: 3478}, portActionPass},
++	}
++	if !policy.sharedSelectedPortsOnly || !slices.Equal(policy.sharedBypassPortEntries, want) {
++		t.Fatalf("selected only: %v, ports: %v", policy.sharedSelectedPortsOnly, policy.sharedBypassPortEntries)
++	}
++	if policy, err = CompileActionPolicy(ActionPolicy{}); err != nil || policy.sharedSelectedPortsOnly {
++		t.Fatalf("no selected port must mean every port: %v", err)
++	}
++	for _, invalid := range []ActionPolicy{
++		{Shared: ActionScope{SelectedPort: []PortMatch{{ProtocolTCP, 0}}}},
++		{Shared: ActionScope{SelectedPort: []PortMatch{{1, 443}}}},
++		{Local: ActionScope{SelectedPort: []PortMatch{{ProtocolTCP, 443}}}},
++	} {
++		if _, err = CompileActionPolicy(invalid); err == nil {
++			t.Fatalf("accepted %+v", invalid)
++		}
++	}
++}
+diff --git a/native/force_intercept_policy.h b/native/force_intercept_policy.h
+--- a/native/force_intercept_policy.h
++++ b/native/force_intercept_policy.h
+@@ -36,5 +36,6 @@ struct sb_force6_key { __u32 prefixlen; __u8 address[16]; };
+ #define SB_PORT_PASS 1U
+ #define SB_PORT_INTERCEPT 2U
+ #define SB_PORT_AFTER_SELECTORS 4U
++#define SB_PORT_SELECTED 8U
+ 
+ #endif
 diff --git a/native/shared_network.bpf.c b/native/shared_network.bpf.c
 --- a/native/shared_network.bpf.c
 +++ b/native/shared_network.bpf.c
@@ -167,6 +345,15 @@ diff --git a/native/shared_network.bpf.c b/native/shared_network.bpf.c
      if (!selected_protocol(ip->protocol, control)) return shared_ingress_pass();
      __u16 fragment = network_order16(ip->fragment_offset);
      if ((fragment & (IPV4_FRAGMENT_OFFSET_MASK | IPV4_FRAGMENT_MORE)) != 0U) {
+@@ -191,7 +200,7 @@ NOINLINE int ingress_ipv4(
+     bool force_intercept = ((control->flags & SB_SHARED_FLAG_FORCE_INTERCEPT_IPV4) != 0U && shared_force_ipv4((const __u8 *)&ip->destination));
+     __u8 port_policy = force_intercept
+         ? SB_SHARED_POLICY_PROXY
+-        : shared_port_policy(protocol, destination_port);
++        : shared_port_policy(protocol, destination_port, control);
+     if (port_policy == SB_SHARED_POLICY_BYPASS) {
+         return shared_ingress_pass();
+     }
 @@ -223,6 +232,13 @@ NOINLINE int ingress_ipv4(
                  }
                  return shared_ingress_pass();
@@ -256,6 +443,15 @@ diff --git a/native/shared_network.bpf.c b/native/shared_network.bpf.c
      if (!selected_protocol(ip->protocol, control)) return TC_ACT_SHOT;
      __u16 fragment = network_order16(ip->fragment_offset);
      if ((fragment & (IPV4_FRAGMENT_OFFSET_MASK | IPV4_FRAGMENT_MORE)) != 0U) {
+@@ -411,7 +486,7 @@ NOINLINE int ingress_ipv6(
+     bool force_intercept = ((control->flags & SB_SHARED_FLAG_FORCE_INTERCEPT_IPV6) != 0U && shared_force_ipv6(ip->destination));
+     __u8 port_policy = force_intercept
+         ? SB_SHARED_POLICY_PROXY
+-        : shared_port_policy(protocol, destination_port);
++        : shared_port_policy(protocol, destination_port, control);
+     if (port_policy == SB_SHARED_POLICY_BYPASS) {
+         return shared_ingress_pass();
+     }
 @@ -440,6 +515,13 @@ NOINLINE int ingress_ipv6(
                  }
                  return shared_ingress_pass();
@@ -305,7 +501,15 @@ diff --git a/native/shared_network.h b/native/shared_network.h
  
  #define SB_SHARED_FLAG_IPV4 (1U << 0)
  
-@@ -53,6 +54,8 @@ struct sb_shared_control {
+@@ -33,6 +34,7 @@
+ #define SB_SHARED_FLAG_EXCLUDE_SOURCE_MAC (1U << 12)
+ #define SB_SHARED_FLAG_DEFAULT_BYPASS (1U << 13)
+ #define SB_SHARED_FLAG_BYPASS_FLOW_CACHE (1U << 14)
++#define SB_SHARED_FLAG_SELECTED_PORTS_ONLY (1U << 15)
+ #define SB_SHARED_FLAG_FORCE_INTERCEPT_IPV4 (1U << 16)
+ #define SB_SHARED_FLAG_FORCE_INTERCEPT_IPV6 (1U << 17)
+ 
+@@ -53,6 +55,8 @@ struct sb_shared_control {
      __u8 reserved2[2];
      __u8 token_ipv6_prefix[16];
      __u32 udp_timeout_seconds;
@@ -314,7 +518,7 @@ diff --git a/native/shared_network.h b/native/shared_network.h
  };
  
  struct sb_shared_original_key {
-@@ -116,7 +119,7 @@ struct sb_shared_scratch {
+@@ -116,7 +120,7 @@ struct sb_shared_scratch {
      struct sb_shared_mac_key source_mac;
  };
  
@@ -334,3 +538,27 @@ diff --git a/native/shared_network_packet.h b/native/shared_network_packet.h
  #define TCP_FLAG_SYN 0x0002U
  #define TCP_FLAG_ACK 0x0010U
  
+diff --git a/native/shared_network_policy.h b/native/shared_network_policy.h
+--- a/native/shared_network_policy.h
++++ b/native/shared_network_policy.h
+@@ -94,10 +94,18 @@ INLINE bool ipv6_client_selected(
+     return false;
+ }
+ 
+-INLINE __u8 shared_port_policy(__u8 protocol, __u16 destination_port) {
++// The caller has already sent mandatory destinations (FakeIP) to the proxy, on
++// whatever port. Passing an unlisted port here, before any flow or cache lookup,
++// leaves the flow to the kernel: it takes no flow table entry, and a client's
++// STUN and peer-to-peer packets share one conntrack mapping.
++INLINE __u8 shared_port_policy(__u8 protocol, __u16 destination_port, const struct sb_shared_control *control) {
+     struct sb_shared_port_key key = {.protocol = protocol, .port = destination_port};
+     __u8 *value = map_lookup(&shared_bypass_port, &key);
+-    if (value == 0) return SB_SHARED_POLICY_CONTINUE;
++    if (value == 0) {
++        return (control->flags & SB_SHARED_FLAG_SELECTED_PORTS_ONLY) != 0U
++            ? SB_SHARED_POLICY_BYPASS
++            : SB_SHARED_POLICY_CONTINUE;
++    }
+     __u8 action = *value;
+     if ((action & ~SB_PORT_AFTER_SELECTORS) == SB_PORT_PASS) return SB_SHARED_POLICY_BYPASS;
+     if (action == SB_PORT_INTERCEPT) return SB_SHARED_POLICY_PROXY;

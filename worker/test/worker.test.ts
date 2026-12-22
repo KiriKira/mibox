@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 
-import { buildSingboxConfig, buildSingboxConfigWithMeta } from '../src/builder.ts';
+import { buildSingboxConfig, buildSingboxConfigWithMeta, DEFAULT_COMMON_PORTS } from '../src/builder.ts';
 import worker from '../src/index.ts';
 import { applyMultiplex, parseNodeUriEntry, parseSubscription } from '../src/parser.ts';
 import { compileRuleLines, extractProxyNodeBypasses } from '../src/rules.ts';
@@ -622,7 +622,7 @@ test('proxy_mode=ebpf generates clean eBPF shared inbound, pre-sniff DNS hijack,
   runSingboxCheckWithLocalSrs(cfg, true);
   runSingboxCheckWithLocalSrs(saCfg, true);
 
-  // Also test eBPF dual-stack (ipv6_proxy=true): ZeroTier/Tailscale bypass + raw overseas IPv6 fast-fallback reject
+  // Also test eBPF dual-stack (ipv6_proxy=true): ZeroTier/Tailscale bypass + raw overseas IPv6 to the IPv6 group
   const v6Cfg = buildSingboxConfig({
     airportNodes: [{ type: 'trojan', tag: 'T1', server: 't.example.com', server_port: 443, password: 'x' }],
     proxyMode: 'ebpf',
@@ -634,6 +634,140 @@ test('proxy_mode=ebpf generates clean eBPF shared inbound, pre-sniff DNS hijack,
   assert.ok(v6Ebpf.shared.bypass_port.includes(9993));
   const v6Rules = (v6Cfg.route as { rules: Array<Record<string, unknown>> }).rules;
   assert.ok(v6Rules.some((r) => Array.isArray(r.source_port) && r.source_port.includes(41641) && r.outbound === 'DIRECT'));
-  assert.ok(v6Rules.some((r) => Array.isArray(r.inbound) && r.inbound.includes('ebpf-in') && r.ip_version === 6 && r.action === 'reject' && r.no_drop === true));
+  assert.ok(!v6Rules.some((r) => r.action === 'reject'));
+  assert.ok(v6Rules.some((r) => Array.isArray(r.inbound) && r.inbound.includes('ebpf-in') && r.ip_version === 6 && r.outbound === '🌐 IPv6 节点'));
   runSingboxCheckWithLocalSrs(v6Cfg, true);
+});
+
+type AnyConfig = {
+  inbounds: Array<Record<string, any>>;
+  outbounds: Array<Record<string, any>>;
+  route: { rules: Array<Record<string, any>> };
+};
+
+async function convert(body: Record<string, unknown>): Promise<AnyConfig> {
+  const res = await worker.fetch(
+    new Request('https://sub.example.workers.dev/convert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        nodes: ['trojan://pw@hk1.example.com:443?sni=hk1.example.com#HK-1'],
+        include_default_rules: false,
+        proxy_mode: 'ebpf',
+        ipv6_proxy: true,
+        ...body,
+      }),
+    }),
+    {}
+  );
+  assert.equal(res.status, 200);
+  return (await res.json()) as AnyConfig;
+}
+
+const isPortRule = (r: Record<string, any>) => r.type === 'logical' && r.rules.some((s: any) => s.port && s.invert);
+const portRuleOf = (cfg: AnyConfig) => cfg.route.rules.find(isPortRule);
+
+test('common_ports limits real addresses in the kernel and in route.rules, never FakeIP', async () => {
+  const rule = (ports: number[]) => ({
+    type: 'logical',
+    mode: 'and',
+    rules: [
+      { inbound: ['ebpf-in'] },
+      // A FakeIP connection has a domain as its destination by now and matches neither version
+      { type: 'logical', mode: 'or', rules: [{ ip_version: 4 }, { ip_version: 6 }] },
+      { port: ports, invert: true },
+    ],
+    outbound: 'DIRECT',
+  });
+
+  const custom = await convert({ common_ports: [443, 80, 443, 0, 70000, 1.5] });
+  assert.deepEqual(custom.inbounds[1].shared.proxy_port, [443, 80]);
+  assert.deepEqual(portRuleOf(custom), rule([443, 80]));
+  runSingboxCheckWithLocalSrs(custom, true);
+
+  // After private, ahead of the IPv6 rules and every rule-set that proxies
+  const rules = custom.route.rules;
+  const at = rules.findIndex(isPortRule);
+  assert.deepEqual(rules[at - 1], { rule_set: ['private'], outbound: 'DIRECT' });
+  assert.deepEqual(rules[at + 1], { rule_set: ['cn', 'cnip'], ip_version: 6, outbound: '🎯 全球直连' });
+  assert.deepEqual(rules[at + 2], { inbound: ['ebpf-in'], ip_version: 6, outbound: '🌐 IPv6 节点' });
+  assert.deepEqual(rules[at + 3], { rule_set: ['ai'], outbound: '🤖 AI 平台' });
+
+  // Empty: every port
+  const all = await convert({ common_ports: [] });
+  assert.equal('proxy_port' in all.inbounds[1].shared, false);
+  assert.equal(portRuleOf(all), undefined);
+  runSingboxCheckWithLocalSrs(all, true);
+
+  // Omitted by an older update.sh: the default list, without the inbound option its core may not know
+  const old = await convert({});
+  assert.equal('proxy_port' in old.inbounds[1].shared, false);
+  assert.deepEqual(portRuleOf(old), rule(DEFAULT_COMMON_PORTS));
+  runSingboxCheckWithLocalSrs(old, true);
+
+  // socket_assign has no port list in the kernel
+  const socketAssign = await convert({ common_ports: [443], ebpf_data_plane: 'socket_assign' });
+  assert.equal('proxy_port' in socketAssign.inbounds[1].shared, false);
+  assert.deepEqual(portRuleOf(socketAssign), rule([443]));
+  runSingboxCheckWithLocalSrs(socketAssign, true);
+
+  // The other modes filter in fw.sh
+  assert.equal(portRuleOf(await convert({ common_ports: [443], proxy_mode: 'nft' })), undefined);
+});
+
+test('the default COMMON_PORTS of the router scripts and the worker agree', () => {
+  const common = fs.readFileSync(path.resolve(import.meta.dirname, '../../router/scripts/common.sh'), 'utf8');
+  assert.equal(/COMMON_PORTS=([\d,]+)\}/.exec(common)?.[1], DEFAULT_COMMON_PORTS.join(','));
+});
+
+test('overseas raw IPv6 goes to the nodes with an IPv6 exit', () => {
+  const node = (tag: string) => ({ type: 'trojan', tag, server: 't.example.com', server_port: 443, password: 'x' });
+  const build = (airport: string[], custom: string[] = []) =>
+    buildSingboxConfig({
+      airportNodes: airport.map(node),
+      customNodes: custom.map(node),
+      proxyMode: 'ebpf',
+      ipv6Proxy: true,
+      includeDefaultRules: false,
+    }) as unknown as AnyConfig;
+  const groupOf = (cfg: AnyConfig) => cfg.outbounds.find((o) => o.tag === '🌐 IPv6 节点')!;
+
+  const dual = build(
+    ['[4][6]Hong Kong🇭🇰A🏠', '[4]Hong Kong🇭🇰B', '[6]Japan', 'US IPv6 01', 'SG-v6', 'HK 16', 'dev6x', 'IPv4 only'],
+    ['自建 双栈']
+  );
+  assert.equal(groupOf(dual).type, 'urltest');
+  assert.deepEqual(groupOf(dual).outbounds, ['[4][6]Hong Kong🇭🇰A🏠', '[6]Japan', 'US IPv6 01', 'SG-v6', '自建 双栈']);
+  assert.ok(!dual.route.rules.some((r) => r.action === 'reject'));
+  runSingboxCheckWithLocalSrs(dual as never, true);
+
+  const none = build(['[4]Hong Kong']);
+  assert.equal(groupOf(none).type, 'selector');
+  assert.equal(groupOf(none).default, '🚀 节点选择');
+  runSingboxCheckWithLocalSrs(none as never, true);
+});
+
+test('node_prefer_ipv6 changes how proxy servers with a domain are resolved, and nothing else', async () => {
+  const nodes = [
+    'trojan://pw@hk1.example.com:443?sni=hk1.example.com#Domain',
+    'trojan://pw@192.0.2.1:443?sni=hk1.example.com#IPv4',
+    'trojan://pw@[2001:db8::1]:443?sni=hk1.example.com#IPv6',
+    'hysteria2://pw@hy.example.com:8443?sni=hy.example.com#Hy2',
+    { type: 'trojan', tag: 'Own', server: 'own.example.com', server_port: 443, password: 'x', domain_resolver: 'dns_direct' },
+  ];
+  const on = await convert({ nodes, node_prefer_ipv6: true });
+  const off = await convert({ nodes });
+  const resolverOf = (cfg: AnyConfig, tag: string) => cfg.outbounds.find((o) => o.tag === tag)!.domain_resolver;
+  const prefer = { server: 'dns_resolver', strategy: 'prefer_ipv6' };
+  assert.deepEqual(resolverOf(on, 'Domain'), prefer);
+  assert.deepEqual(resolverOf(on, 'Hy2'), prefer);
+  assert.equal(resolverOf(on, 'IPv4'), undefined);
+  assert.equal(resolverOf(on, 'IPv6'), undefined);
+  assert.equal(resolverOf(on, 'Own'), 'dns_direct');
+  assert.equal(resolverOf(on, 'DIRECT'), undefined);
+  assert.equal(resolverOf(off, 'Domain'), undefined);
+  for (const cfg of [on, off]) {
+    assert.equal((cfg.route as Record<string, unknown>).default_domain_resolver, 'dns_resolver');
+    runSingboxCheckWithLocalSrs(cfg as never, true);
+  }
 });

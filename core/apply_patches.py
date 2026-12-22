@@ -128,6 +128,22 @@ def patch_box(build_dir: Path) -> None:
     )
     replace_once(
         p,
+        '\tboxService "github.com/sagernet/sing-box/adapter/service"\n',
+        '\tboxService "github.com/sagernet/sing-box/adapter/service"\n'
+        '\t"github.com/sagernet/sing-box/common/antiloop"\n',
+    )
+    replace_once(
+        p,
+        '\t\treturn nil, E.Cause(err, "initialize router")\n\t}\n\tif needClashAPI',
+        '\t\treturn nil, E.Cause(err, "initialize router")\n\t}\n'
+        '\tif antiLoop := antiloop.New(ctx, logFactory.NewLogger("anti-loop"), options.Options); antiLoop != nil {\n'
+        "\t\trouter.InsertRuleAfterSniff(antiLoop.Rule())\n"
+        "\t\tinternalServices = append(internalServices, antiLoop)\n"
+        "\t}\n"
+        "\tif needClashAPI",
+    )
+    replace_once(
+        p,
         "\t\ttrafficManager := trafficcontrol.NewManager()\n"
         "\t\tservice.MustRegisterPtr(ctx, trafficManager)\n"
         "\t\trouter.AppendTracker(trafficManager)\n"

@@ -53,6 +53,10 @@ interface ConvertRequestBody {
   base_dir?: string;
   bypass_dir?: string;
   ipv6_proxy?: boolean;
+  /** eBPF mode: ports of real (non-FakeIP) addresses to proxy; `[]` = every port, omitted = the default list */
+  common_ports?: number[];
+  /** Reach proxy servers that have AAAA records over IPv6 first */
+  node_prefer_ipv6?: boolean;
 }
 
 function checkAuth(request: Request, env: Env): boolean {
@@ -412,6 +416,8 @@ export default {
         baseDir: reqBody.base_dir,
         bypassDir: reqBody.bypass_dir,
         ipv6Proxy: reqBody.ipv6_proxy,
+        commonPorts: Array.isArray(reqBody.common_ports) ? reqBody.common_ports : undefined,
+        nodePreferIPv6: reqBody.node_prefer_ipv6 === true,
       });
 
       return new Response(JSON.stringify(config, null, 2), {

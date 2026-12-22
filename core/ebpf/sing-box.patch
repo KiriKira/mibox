@@ -1,3 +1,118 @@
+diff --git a/option/ebpf.go b/option/ebpf.go
+--- a/option/ebpf.go
++++ b/option/ebpf.go
+@@ -70,6 +70,9 @@ type EBPFSharedOptions struct {
+ 	ExcludeMACAddress    badoption.Listable[string]       `json:"exclude_mac_address,omitempty"`
+ 	BypassPort           badoption.Listable[uint16]       `json:"bypass_port,omitempty"`
+ 	BypassPortRange      badoption.Listable[string]       `json:"bypass_port_range,omitempty"`
++	// ProxyPort limits interception of real addresses to these destination ports.
++	// FakeIP is intercepted on every port. Empty means every port.
++	ProxyPort badoption.Listable[uint16] `json:"proxy_port,omitempty"`
+ }
+ 
+ // EffectiveEnablement returns the local and shared paths selected by the
+diff --git a/protocol/ebpf/action_policy.go b/protocol/ebpf/action_policy.go
+--- a/protocol/ebpf/action_policy.go
++++ b/protocol/ebpf/action_policy.go
+@@ -165,6 +165,7 @@ func (i *Inbound) compileActionPolicy() (commonEBPF.CompiledPolicy, error) {
+ 	sharedFakeIPv4, sharedFakeIPv6 := i.fakeIPPrefixesForScope(true)
+ 	appendDestinationPolicy(&policy.Shared, i.sharedBypassPrivate, i.sharedBypassPort, i.sharedDNSMode,
+ 		sharedFakeIPv4, sharedFakeIPv6, i.sharedBypassExclude, i.enableTCP, i.enableUDP)
++	policy.Shared.SelectedPort = selectedPorts(i.sharedProxyPort, i.enableTCP, i.enableUDP)
+ 	i.localInitialDestinations = destinationPassDecisions(policy.Local.DestinationCIDR)
+ 	i.sharedInitialDestinations = destinationPassDecisions(policy.Shared.DestinationCIDR)
+ 	return commonEBPF.CompileActionPolicy(policy)
+@@ -198,6 +199,7 @@ func (i *Inbound) fakeIPForceInterceptRequired(shared bool) bool {
+ 			len(i.sharedIncludeMAC) > 0 ||
+ 			len(i.sharedExcludeMAC) > 0 ||
+ 			len(i.sharedBypassPort) > 0 ||
++			len(i.sharedProxyPort) > 0 ||
+ 			i.sharedDNSMode == dnsModeOff ||
+ 			len(i.sharedBypassRules.ruleSets) > 0
+ 	}
+@@ -264,6 +266,20 @@ func appendDestinationPolicy(
+ 	appendPortDecisions(scope, bypassPorts, dnsMode, enableTCP, enableUDP)
+ }
+ 
++func selectedPorts(ranges []portRange, enableTCP, enableUDP bool) (selected []commonEBPF.PortMatch) {
++	for _, portRange := range ranges {
++		for port := uint32(portRange.Start); port <= uint32(portRange.End); port++ {
++			if enableTCP {
++				selected = append(selected, commonEBPF.PortMatch{Protocol: commonEBPF.ProtocolTCP, Port: uint16(port)})
++			}
++			if enableUDP {
++				selected = append(selected, commonEBPF.PortMatch{Protocol: commonEBPF.ProtocolUDP, Port: uint16(port)})
++			}
++		}
++	}
++	return
++}
++
+ func appendPortDecisions(scope *commonEBPF.ActionScope, bypass []portRange, dnsMode string, enableTCP, enableUDP bool) {
+ 	for _, portRange := range bypass {
+ 		for port := portRange.Start; port <= portRange.End; port++ {
+diff --git a/protocol/ebpf/config.go b/protocol/ebpf/config.go
+--- a/protocol/ebpf/config.go
++++ b/protocol/ebpf/config.go
+@@ -309,7 +309,7 @@ func validateSharedOptions(enabled bool, options option.EBPFSharedOptions) error
+ 		len(options.BypassExclude) > 0 ||
+ 		len(options.IncludeSourceCIDR) > 0 || len(options.ExcludeSourceCIDR) > 0 ||
+ 		len(options.IncludeMACAddress) > 0 || len(options.ExcludeMACAddress) > 0 ||
+-		len(options.BypassPort) > 0 || len(options.BypassPortRange) > 0 ||
++		len(options.BypassPort) > 0 || len(options.BypassPortRange) > 0 || len(options.ProxyPort) > 0 ||
+ 		len(options.BypassRuleSet) > 0 {
+ 		return E.New("shared options require shared interception")
+ 	}
+diff --git a/protocol/ebpf/inbound.go b/protocol/ebpf/inbound.go
+--- a/protocol/ebpf/inbound.go
++++ b/protocol/ebpf/inbound.go
+@@ -6,6 +6,7 @@ import (
+ 	"context"
+ 	"net/netip"
+ 	"runtime"
++	"slices"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -172,6 +173,7 @@ type Inbound struct {
+ 	sharedBypassPrivate       bool
+ 	localBypassPort           []portRange
+ 	sharedBypassPort          []portRange
++	sharedProxyPort           []portRange
+ 	localBypassExclude        []netip.Prefix
+ 	sharedBypassExclude       []netip.Prefix
+ 	tcPriority                uint16
+@@ -267,6 +269,13 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	sharedProxyPort, err := parsePortRanges("shared.proxy_port", options.Shared.ProxyPort, nil)
++	if err != nil {
++		return nil, err
++	}
++	if len(sharedProxyPort) > 0 && sharedEnabled && selection.shared != dataPlanePacketRewrite {
++		return nil, E.New("shared.proxy_port requires shared.data_plane: ", sharedDataPlanePacketRewrite)
++	}
+ 	localBypassExclude, err := normalizeCIDRs("local.bypass_exclude", options.Local.BypassExclude)
+ 	if err != nil {
+ 		return nil, err
+@@ -295,7 +304,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	if err = validatePortPolicyCapacity("local bypass_port", localBypassPort, localDNSMode, enableTCP, enableUDP); err != nil {
+ 		return nil, err
+ 	}
+-	if err = validatePortPolicyCapacity("shared bypass_port", sharedBypassPort, sharedDNSMode, enableTCP, enableUDP); err != nil {
++	if err = validatePortPolicyCapacity("shared bypass_port and proxy_port", slices.Concat(sharedBypassPort, sharedProxyPort), sharedDNSMode, enableTCP, enableUDP); err != nil {
+ 		return nil, err
+ 	}
+ 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
+@@ -341,6 +350,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		sharedBypassPrivate: options.Shared.BypassPrivateAddress == nil || *options.Shared.BypassPrivateAddress,
+ 		localBypassPort:     localBypassPort,
+ 		sharedBypassPort:    sharedBypassPort,
++		sharedProxyPort:     sharedProxyPort,
+ 		localBypassExclude:  localBypassExclude,
+ 		sharedBypassExclude: sharedBypassExclude,
+ 		tcPriority:          uint16(options.TCPriority),
 diff --git a/protocol/ebpf/shared_rewrite.go b/protocol/ebpf/shared_rewrite.go
 --- a/protocol/ebpf/shared_rewrite.go
 +++ b/protocol/ebpf/shared_rewrite.go

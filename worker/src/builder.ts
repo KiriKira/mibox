@@ -1,5 +1,5 @@
 import { applyMultiplex, deduplicateTags, type CustomNodeInput, type MuxPolicy, type SingboxOutbound } from './parser.ts';
-import { compileDirectBypassEntries, compileRuleLines, extractProxyNodeBypasses } from './rules.ts';
+import { compileDirectBypassEntries, compileRuleLines, extractProxyNodeBypasses, isIPv4, isIPv6 } from './rules.ts';
 import { BUILTIN_RULESETS, getRulesetByTag, type RulesetEntry } from './rulesets.ts';
 
 export type ProxyMode = 'legacy' | 'nft' | 'ebpf';
@@ -30,6 +30,14 @@ export interface BuildConfigOptions {
   baseDir?: string;
   bypassDir?: string;
   ipv6Proxy?: boolean;
+  /**
+   * eBPF mode: ports of real (non-FakeIP) addresses to proxy, the rest goes DIRECT; `[]` = every port.
+   * Omitted means a router that predates the option: the default list applies, but only as a route
+   * rule, because its core may not know the inbound's `proxy_port` yet and would refuse the config.
+   */
+  commonPorts?: number[];
+  /** Resolve proxy servers with `prefer_ipv6` (IPv4 stays the fallback) */
+  nodePreferIPv6?: boolean;
 }
 
 export interface BuildConfigResult {
@@ -45,6 +53,13 @@ const REGION_DEFS: Array<{ tag: string; re: RegExp }> = [
   { tag: '🇸🇬 新加坡节点', re: /新加坡|狮城|SG|Singapore|🇸🇬/i },
   { tag: '🇺🇸 美国节点', re: /美国|美國|US|United\s*States|Los\s*Angeles|San\s*Jose|Seattle|🇺🇸/i },
 ];
+
+const IPV6_GROUP = '🌐 IPv6 节点';
+/** Nodes that say they have an IPv6 exit: `[6]`, `[4][6]`, `IPv6`, `v6`, `双栈` */
+const IPV6_NODE_RE = /\[6\]|ipv6|双栈|(?<![a-z0-9])v6(?![a-z0-9])/i;
+
+/** Same list as COMMON_PORTS in router/scripts/common.sh */
+export const DEFAULT_COMMON_PORTS = [22, 80, 143, 194, 443, 465, 587, 853, 993, 995, 5222, 8080, 8443, 7531];
 
 /** Migrated from ShellCrash fake_ip_filter + fake_ip_filter.list (clean, without broken `*`) */
 const BASE_FAKEIP_BYPASS_DOMAINS = [
@@ -213,6 +228,13 @@ function tuneOutboundDialer(node: SingboxOutbound): SingboxOutbound {
   return node;
 }
 
+/** The node's server is a domain and nothing else decides how it is resolved. */
+function preferIPv6(node: SingboxOutbound): SingboxOutbound {
+  const server = typeof node.server === 'string' ? node.server.replace(/^\[|\]$/g, '') : '';
+  if (!server || isIPv4(server) || isIPv6(server) || node.domain_resolver || node.detour) return node;
+  return { ...node, domain_resolver: { server: 'dns_resolver', strategy: 'prefer_ipv6' } };
+}
+
 function uniqueStrings(lists: string[][]): string[] {
   const s = new Set<string>();
   for (const arr of lists) {
@@ -231,7 +253,8 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
   const customClean = applyMultiplex(customList.map(stripCustomMeta), opts.muxPolicy).map(tuneOutboundDialer);
 
   // Deduplicate tags across airport + custom nodes
-  const allLeafNodes = deduplicateTags([...airportWithMux, ...customClean]);
+  const dedupedNodes = deduplicateTags([...airportWithMux, ...customClean]);
+  const allLeafNodes = opts.nodePreferIPv6 ? dedupedNodes.map(preferIPv6) : dedupedNodes;
   const airportCount = airportWithMux.length;
   const airportTags = allLeafNodes.slice(0, airportCount).map((n) => n.tag);
   const customTags = allLeafNodes.slice(airportCount).map((n) => n.tag);
@@ -296,6 +319,24 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     }
   }
 
+  // Nodes with an IPv6 exit, for connections to raw IPv6 addresses. The test URL has no IPv4 address,
+  // so a node that only claims IPv6 fails the test. Always present: custom rules may name the group.
+  const ipv6Members = uniqueStrings([
+    extraGroupMembers.get(IPV6_GROUP) || [],
+    allLeafNodes.map((n) => n.tag).filter((t) => IPV6_NODE_RE.test(t)),
+  ]);
+  const ipv6Outbound: Record<string, unknown> =
+    ipv6Members.length > 0
+      ? {
+          type: 'urltest',
+          tag: IPV6_GROUP,
+          outbounds: ipv6Members,
+          url: 'https://ipv6.google.com/generate_204',
+          interval: '3m',
+          tolerance: 30,
+        }
+      : { type: 'selector', tag: IPV6_GROUP, outbounds: ['🚀 节点选择'], default: '🚀 节点选择' };
+
   const serviceSelector = (tag: string, defaults: string[]): Record<string, unknown> => {
     const extras = extraGroupMembers.get(tag) || [];
     const list = [...new Set([...defaults, ...extras, ...activeRegionTags, '👉 手动选择', 'DIRECT'])];
@@ -355,6 +396,7 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
       default: '🚀 节点选择',
     },
     ...regionOutbounds,
+    ipv6Outbound,
     { type: 'direct', tag: 'DIRECT' },
     { type: 'block', tag: 'REJECT' },
     ...allLeafNodes,
@@ -461,6 +503,14 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     .filter(Boolean)
     .map((ip) => (ip.includes('/') ? ip : ip.includes(':') ? `${ip}/128` : `${ip}/32`));
 
+  const commonPorts = [...new Set(opts.commonPorts ?? DEFAULT_COMMON_PORTS)].filter(
+    (p) => Number.isInteger(p) && p >= 1 && p <= 65535
+  );
+  const ebpfDataPlane = opts.ebpfDataPlane === 'socket_assign' ? 'socket_assign' : 'packet_rewrite';
+  // The kernel lets the other ports pass before they cost a flow entry or lose their NAT mapping.
+  // Only packet_rewrite can; the route rule below says the same for whatever still gets here.
+  const kernelPorts = opts.commonPorts && ebpfDataPlane === 'packet_rewrite' ? commonPorts : [];
+
   const routeRules: Record<string, unknown>[] = [
     ...(isEbpfMode ? [{ inbound: ['ebpf-in'], port: 53, action: 'hijack-dns' }] : []),
     // FakeIP connections already have Destination rewritten to FQDN (ip_version == 0) before route.rules,
@@ -504,14 +554,29 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     ...compiledRules.routeRules,
     // Binary .srs rule-sets
     { rule_set: ['private'], outbound: 'DIRECT' },
+    // Real addresses on uncommon ports (P2P, WebRTC, other proxies) go DIRECT. FakeIP connections have
+    // no ip_version here, their destination is a domain again, so they stay proxied on every port.
+    ...(isEbpfMode && commonPorts.length > 0
+      ? [
+          {
+            type: 'logical',
+            mode: 'and',
+            rules: [
+              { inbound: ['ebpf-in'] },
+              { type: 'logical', mode: 'or', rules: [{ ip_version: 4 }, { ip_version: 6 }] },
+              { port: commonPorts, invert: true },
+            ],
+            outbound: 'DIRECT',
+          },
+        ]
+      : []),
     // Under eBPF dual-stack (ipv6_proxy=true), IPv6 DNS (port 53) is hijacked and returns empty AAAA + IPv4 FakeIP
-    // for proxied domains, while CN/direct/VPN/homelab IPv6 stays native DIRECT. For any remaining overseas raw IPv6
-    // (e.g. Android DoH bypassing port 53), send an instant TCP RST / ICMPv6 unreachable so Happy Eyeballs falls back
-    // to IPv4 in <1ms — preventing hangs when a URLTest/Selector picks an IPv4-only ([4]) proxy node.
+    // for proxied domains, while CN/direct/VPN/homelab IPv6 stays native DIRECT. The remaining overseas raw IPv6
+    // (e.g. Android DoH bypassing port 53) needs a node with an IPv6 exit: an IPv4-only ([4]) one would hang.
     ...(isEbpfMode && opts.ipv6Proxy
       ? [
           { rule_set: ['cn', 'cnip'], ip_version: 6, outbound: '🎯 全球直连' },
-          { inbound: ['ebpf-in'], ip_version: 6, action: 'reject', method: 'default', no_drop: true },
+          { inbound: ['ebpf-in'], ip_version: 6, outbound: IPV6_GROUP },
         ]
       : []),
     { rule_set: ['ai'], outbound: '🤖 AI 平台' },
@@ -549,13 +614,14 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
           },
           shared: {
             enabled: true,
-            data_plane: opts.ebpfDataPlane === 'socket_assign' ? 'socket_assign' : 'packet_rewrite',
+            data_plane: ebpfDataPlane,
             dns_mode: 'respect_policy',
             interface: [opts.lanInterface || 'br-lan'],
             ipv6: Boolean(opts.ipv6Proxy),
             bypass_private_address: true,
             bypass_rule_set: ['cnip'],
             bypass_port: [500, 1194, 1701, 1723, 3478, 4500, 5349, 7844, 9993, 41641, 51820],
+            ...(kernelPorts.length > 0 ? { proxy_port: kernelPorts } : {}),
             ...(ebpfExcludeMacs.length > 0 ? { exclude_mac_address: ebpfExcludeMacs } : {}),
             ...(ebpfExcludeCidrs.length > 0 ? { exclude_source_cidr: ebpfExcludeCidrs } : {}),
           },

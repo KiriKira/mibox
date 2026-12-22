@@ -49,6 +49,10 @@ SHARED_DATA_DIR="${MI_SHARED_DATA_DIR:-$SHARED_BASE_DIR/data}"
 # 优先读取当前系统专属的 env.conf（区分 5.4 iptables 与 6.18 ebpf 模式）
 [ -f "$BASE_DIR/etc/env.conf" ] && . "$BASE_DIR/etc/env.conf"
 
+# 直连真实 IP 时只代理这些端口。未设置才取默认值；显式留空（或 all）表示全端口
+: "${COMMON_PORTS=22,80,143,194,443,465,587,853,993,995,5222,8080,8443,7531}"
+if [ "$COMMON_PORTS" = "all" ]; then COMMON_PORTS=""; fi
+
 # 兼容 gzip 压缩二进制以节省 /mnt/other_vol 闪存空间
 resolve_singbox_bin() {
     plain="$BASE_DIR/bin/sing-box"

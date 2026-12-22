@@ -61,7 +61,8 @@ if [ "${SLIM:-1}" = "1" ]; then
 fi
 
 echo "==> Running unit tests..."
-"$GO_BIN" test -tags "$TAGS" ./log/ ./common/trafficcontrol/... ./experimental/trafficstats/...
+"$GO_BIN" test -tags "$TAGS" ./log/ ./common/antiloop/ ./common/trafficcontrol/... ./experimental/trafficstats/...
+"$GO_BIN" test -tags "$TAGS" -run 'InsertRule' ./route/
 "$GO_BIN" test -tags "$TAGS" -run 'Shared' ./protocol/ebpf/ github.com/CHIZI-0618/sing-ebpf/internal/core
 
 LDFLAGS_SHARED="$(cat release/LDFLAGS 2>/dev/null || true)"

@@ -204,6 +204,29 @@ get_clash_secret() {
     fi
 }
 
+# "22,80" -> [22,80]；空字符串 -> []（全端口）。未设置时的默认值在 common.sh。
+common_ports_json() {
+    printf '%s\n' "$COMMON_PORTS" | awk '
+        {
+            gsub(/[[:space:]]+/, ",")
+            count = split($0, items, ",")
+            for (i = 1; i <= count; i++) {
+                if (items[i] == "") continue
+                given = 1
+                if (items[i] !~ /^[0-9]+$/ || items[i] + 0 < 1 || items[i] + 0 > 65535) {
+                    printf "WARN: COMMON_PORTS: ignoring \"%s\", not a port\n", items[i] > "/dev/stderr"
+                    continue
+                }
+                if (!seen[items[i] + 0]++) list = list (list == "" ? "" : ",") (items[i] + 0)
+            }
+        }
+        END {
+            if (given && list == "") exit 1
+            printf "[%s]", list
+        }
+    '
+}
+
 build_payload() {
     subs_json="$(json_array_from_file "$SOURCES_FILE" subs)"
     nodes_json="$(json_array_from_file "$SOURCES_FILE" nodes)"
@@ -226,6 +249,14 @@ build_payload() {
     ipv6_json="false"
     [ "${IPV6_PROXY:-$ipv6_default}" = "1" ] && ipv6_json="true"
 
+    node_ipv6_json="false"
+    [ "${NODE_PREFER_IPV6:-0}" = "1" ] && node_ipv6_json="true"
+    # 写错的列表不能当成「全端口」
+    ports_json="$(common_ports_json)" || {
+        echo "ERROR: COMMON_PORTS=\"$COMMON_PORTS\" contains no valid port" >&2
+        return 1
+    }
+
     cat > "$TMP_PAYLOAD" << EOF
 {
   "subscriptions": ${subs_json},
@@ -242,7 +273,9 @@ build_payload() {
   "bypass_ips": ${bypass_ips_json},
   "base_dir": "${BASE_DIR}",
   "bypass_dir": "${SHARED_ETC_DIR}",
-  "ipv6_proxy": ${ipv6_json}
+  "ipv6_proxy": ${ipv6_json},
+  "common_ports": ${ports_json},
+  "node_prefer_ipv6": ${node_ipv6_json}
 }
 EOF
 }
