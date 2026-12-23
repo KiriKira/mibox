@@ -53,6 +53,7 @@
 
 ## 内置防双重隧道与 VPN 放行机制
 1. **自动防双重代理**：Worker 自动提取所有订阅和自建节点的 `server` 域名/IP 以及共享机场父域名（如多个节点共享 `*.137872.xyz`、`*.openkiri.zip`），同时写入 `dns_direct`（绕过 FakeIP）与 `route.rules -> DIRECT`，手机/电脑自开梯子绝不会套娃双重隧道。
+3. **内置 Anthropic / Claude 分流**：与 Junction 配置同一套匹配器（`anthropic.com` / `claude.ai` / `claude.com` / `clau.de` / `claude.dev` / `claude*usercontent|mcp*` 后缀、`anthropic.auth0.com` 等精确域、`datadog` / `sift` 关键字、`160.79.104.0/21` 与 `2607:6bc0::/32`），排在 `ai.srs` 之前统一进 `🤖 AI 平台`，同时把 A 查询直接送 `dns_fakeip`（不等长尾 evaluate）。这样即使上游 `ai.srs` 改版漏掉某个域名，Claude 也不会掉进「漏网之鱼」。
 2. **VPN 流量保护**：标准 VPN 端口（WireGuard `51820`、IPsec `500/4500`、OpenVPN `1194`、L2TP/PPTP `1701/1723`、Tailscale `41641`）自动 `DIRECT`；公司 GlobalProtect / GlobalConnect 等 443 端口 SSL VPN 只需把网关域名/通配符加入 `bypass_direct` 或 `custom_rules`（如 `DOMAIN-SUFFIX,synopsys.com,DIRECT`），即同时免 FakeIP + 路由直连。
 
 ---

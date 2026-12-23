@@ -6,7 +6,14 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 
-import { buildSingboxConfig, buildSingboxConfigWithMeta, DEFAULT_COMMON_PORTS } from '../src/builder.ts';
+import {
+  ANTHROPIC_CIDRS,
+  ANTHROPIC_KEYWORDS,
+  ANTHROPIC_SUFFIXES,
+  buildSingboxConfig,
+  buildSingboxConfigWithMeta,
+  DEFAULT_COMMON_PORTS,
+} from '../src/builder.ts';
 import worker from '../src/index.ts';
 import { applyMultiplex, parseNodeUriEntry, parseSubscription } from '../src/parser.ts';
 import { compileRuleLines, extractProxyNodeBypasses } from '../src/rules.ts';
@@ -691,7 +698,21 @@ test('common_ports limits real addresses in the kernel and in route.rules, never
   assert.deepEqual(rules[at - 1], { rule_set: ['private'], outbound: 'DIRECT' });
   assert.deepEqual(rules[at + 1], { rule_set: ['cn', 'cnip'], ip_version: 6, outbound: '🎯 全球直连' });
   assert.deepEqual(rules[at + 2], { inbound: ['ebpf-in'], ip_version: 6, outbound: '🌐 IPv6 节点' });
-  assert.deepEqual(rules[at + 3], { rule_set: ['ai'], outbound: '🤖 AI 平台' });
+  assert.deepEqual(rules[at + 3], {
+    domain: [
+      'servd-anthropic-website.b-cdn.net',
+      'anthropic.com.cdn.cloudflare.net',
+      'anthropic.auth0.com',
+      'anthropic-com.ghost.io',
+      'browser-intake-us5-datadoghq.com',
+      'cdn.usefathom.com',
+    ],
+    domain_suffix: ANTHROPIC_SUFFIXES,
+    domain_keyword: ANTHROPIC_KEYWORDS,
+    outbound: '🤖 AI 平台',
+  });
+  assert.deepEqual(rules[at + 4], { ip_cidr: ANTHROPIC_CIDRS, outbound: '🤖 AI 平台' });
+  assert.deepEqual(rules[at + 5], { rule_set: ['ai'], outbound: '🤖 AI 平台' });
 
   // Empty: every port
   const all = await convert({ common_ports: [] });
@@ -713,6 +734,34 @@ test('common_ports limits real addresses in the kernel and in route.rules, never
 
   // The other modes filter in fw.sh
   assert.equal(portRuleOf(await convert({ common_ports: [443], proxy_mode: 'nft' })), undefined);
+});
+
+test('Anthropic matchers from the Junction config run ahead of ai.srs and resolve through FakeIP', async () => {
+  const cfg = await convert({});
+  const rules = cfg.route.rules;
+
+  const anthropicAt = rules.findIndex(
+    (r) => Array.isArray(r.domain) && r.domain.includes('anthropic.auth0.com') && r.outbound === '🤖 AI 平台'
+  );
+  assert.ok(anthropicAt >= 0, 'anthropic domain rule must exist');
+  assert.deepEqual(rules[anthropicAt].domain_suffix, ANTHROPIC_SUFFIXES);
+  assert.deepEqual(rules[anthropicAt].domain_keyword, ANTHROPIC_KEYWORDS);
+  assert.deepEqual(rules[anthropicAt + 1], { ip_cidr: ANTHROPIC_CIDRS, outbound: '🤖 AI 平台' });
+
+  const aiAt = rules.findIndex(
+    (r) => Array.isArray(r.rule_set) && r.rule_set.length === 1 && r.rule_set[0] === 'ai'
+  );
+  assert.ok(aiAt > anthropicAt + 1, 'anthropic rules must come before the ai rule-set');
+
+  const dnsRules = (cfg as unknown as { dns: { rules: Array<Record<string, any>> } }).dns.rules;
+  const dnsAt = dnsRules.findIndex((r) => Array.isArray(r.domain) && r.domain.includes('anthropic.auth0.com'));
+  assert.ok(dnsAt >= 0, 'anthropic dns rule must exist');
+  assert.equal(dnsRules[dnsAt].server, 'dns_fakeip');
+  assert.deepEqual(dnsRules[dnsAt].query_type, ['A']);
+  const knownProxyAt = dnsRules.findIndex((r) => Array.isArray(r.rule_set) && r.rule_set.includes('ai'));
+  assert.ok(knownProxyAt > dnsAt, 'anthropic FakeIP rule must precede the rule-set FakeIP batch');
+
+  runSingboxCheckWithLocalSrs(cfg, true);
 });
 
 test('the default COMMON_PORTS of the router scripts and the worker agree', () => {

@@ -61,6 +61,41 @@ const IPV6_NODE_RE = /\[6\]|ipv6|双栈|(?<![a-z0-9])v6(?![a-z0-9])/i;
 /** Same list as COMMON_PORTS in router/scripts/common.sh */
 export const DEFAULT_COMMON_PORTS = [22, 80, 143, 194, 443, 465, 587, 853, 993, 995, 5222, 8080, 8443, 7531];
 
+/**
+ * Anthropic / Claude matchers, ported from the Junction worker (`src/rules/anthropic.js`).
+ *
+ * Explicit rules instead of leaning on `ai.srs` alone: that third-party set drops the CDN/telemetry
+ * hosts Claude needs and changes without notice. These matchers run ahead of it, so Claude traffic
+ * stays on the AI policy group no matter how the upstream rule-set is edited.
+ * Target group: 🤖 AI 平台 (the self-hosted tencent-tokyo node declares that group in sources.conf).
+ */
+export const ANTHROPIC_HOSTS = [
+  'servd-anthropic-website.b-cdn.net',
+  'anthropic.com.cdn.cloudflare.net',
+  'anthropic.auth0.com',
+  'anthropic-com.ghost.io',
+  'browser-intake-us5-datadoghq.com',
+  'cdn.usefathom.com',
+];
+export const ANTHROPIC_SUFFIXES = [
+  'anthropic.com',
+  'claude.ai',
+  'claude.com',
+  'clau.de',
+  'claude.dev',
+  'claudemcpclient.com',
+  'claudemcpcontent.com',
+  'claudeusercontent.com',
+  'sentry.io',
+  'statsigapi.net',
+  'intercom.io',
+  'intercomcdn.com',
+];
+export const ANTHROPIC_KEYWORDS = ['datadog', 'sift'];
+/** Anthropic-owned ARIN allocations; domains are never resolved merely to match these. */
+export const ANTHROPIC_CIDRS = ['160.79.104.0/21', '2607:6bc0::/32'];
+export const ANTHROPIC_OUTBOUND = '🤖 AI 平台';
+
 /** Migrated from ShellCrash fake_ip_filter + fake_ip_filter.list (clean, without broken `*`) */
 const BASE_FAKEIP_BYPASS_DOMAINS = [
   'time-ios.apple.com',
@@ -579,6 +614,14 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
           { inbound: ['ebpf-in'], ip_version: 6, outbound: IPV6_GROUP },
         ]
       : []),
+    // Anthropic / Claude matchers ahead of `ai.srs`: same set the Junction config uses
+    {
+      domain: ANTHROPIC_HOSTS,
+      domain_suffix: ANTHROPIC_SUFFIXES,
+      domain_keyword: ANTHROPIC_KEYWORDS,
+      outbound: ANTHROPIC_OUTBOUND,
+    },
+    { ip_cidr: ANTHROPIC_CIDRS, outbound: ANTHROPIC_OUTBOUND },
     { rule_set: ['ai'], outbound: '🤖 AI 平台' },
     { rule_set: ['youtube'], outbound: '📹 油管视频' },
     { rule_set: ['netflix', 'netflixip'], outbound: '🎥 奈飞视频' },
@@ -722,6 +765,17 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
         // Block AAAA for CN domains (force IPv4 while preserving native IPv6 for argotunnel, private/LAN & homelab domains)
         { rule_set: ['cn'], query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
         { rule_set: ['cn'], action: 'route', server: 'dns_direct' },
+        // Anthropic / Claude: FakeIP immediately, so the route matchers above see the domain
+        // (otherwise these hosts fall into the 1500ms long-tail evaluate and may resolve to a real IP).
+        {
+          domain: ANTHROPIC_HOSTS,
+          domain_suffix: ANTHROPIC_SUFFIXES,
+          domain_keyword: ANTHROPIC_KEYWORDS,
+          query_type: ['A'],
+          action: 'route',
+          server: 'dns_fakeip',
+          rewrite_ttl: 1,
+        },
         // Known proxy rule-sets: immediate FakeIP (0ms, zero DNS leak, outbound receives FQDN)
         {
           rule_set: ['ai', 'youtube', 'netflix', 'media', 'games', 'proxy'],
