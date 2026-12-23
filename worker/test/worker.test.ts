@@ -709,9 +709,9 @@ test('common_ports limits real addresses in the kernel and in route.rules, never
     ],
     domain_suffix: ANTHROPIC_SUFFIXES,
     domain_keyword: ANTHROPIC_KEYWORDS,
-    outbound: '🤖 AI 平台',
+    outbound: '🧠 Anthropic',
   });
-  assert.deepEqual(rules[at + 4], { ip_cidr: ANTHROPIC_CIDRS, outbound: '🤖 AI 平台' });
+  assert.deepEqual(rules[at + 4], { ip_cidr: ANTHROPIC_CIDRS, outbound: '🧠 Anthropic' });
   assert.deepEqual(rules[at + 5], { rule_set: ['ai'], outbound: '🤖 AI 平台' });
 
   // Empty: every port
@@ -741,12 +741,12 @@ test('Anthropic matchers from the Junction config run ahead of ai.srs and resolv
   const rules = cfg.route.rules;
 
   const anthropicAt = rules.findIndex(
-    (r) => Array.isArray(r.domain) && r.domain.includes('anthropic.auth0.com') && r.outbound === '🤖 AI 平台'
+    (r) => Array.isArray(r.domain) && r.domain.includes('anthropic.auth0.com') && r.outbound === '🧠 Anthropic'
   );
   assert.ok(anthropicAt >= 0, 'anthropic domain rule must exist');
   assert.deepEqual(rules[anthropicAt].domain_suffix, ANTHROPIC_SUFFIXES);
   assert.deepEqual(rules[anthropicAt].domain_keyword, ANTHROPIC_KEYWORDS);
-  assert.deepEqual(rules[anthropicAt + 1], { ip_cidr: ANTHROPIC_CIDRS, outbound: '🤖 AI 平台' });
+  assert.deepEqual(rules[anthropicAt + 1], { ip_cidr: ANTHROPIC_CIDRS, outbound: '🧠 Anthropic' });
 
   const aiAt = rules.findIndex(
     (r) => Array.isArray(r.rule_set) && r.rule_set.length === 1 && r.rule_set[0] === 'ai'
@@ -762,6 +762,49 @@ test('Anthropic matchers from the Junction config run ahead of ai.srs and resolv
   assert.ok(knownProxyAt > dnsAt, 'anthropic FakeIP rule must precede the rule-set FakeIP batch');
 
   runSingboxCheckWithLocalSrs(cfg, true);
+});
+
+test('🧠 Anthropic is its own selector: every self-built node plus the usual service-group defaults', () => {
+  const node = (tag: string) => ({ type: 'trojan' as const, tag, server: `${tag.toLowerCase()}.example.com`, server_port: 443, password: 'x' });
+  const cfg = buildSingboxConfig({
+    airportNodes: [node('🇭🇰 HK-airport'), node('🇺🇸 US-airport')],
+    customNodes: [
+      { ...node('tencent-tokyo'), groups: [] },
+      { ...node('litemoe-hy2'), groups: ['👉 手动选择'] },
+    ],
+    includeDefaultRules: false,
+  }) as Record<string, any>;
+
+  const group = (cfg.outbounds as Array<Record<string, any>>).find((o) => o.tag === '🧠 Anthropic');
+  assert.ok(group, '🧠 Anthropic selector must exist');
+  const members = group!.outbounds as string[];
+  // self-built nodes first (so the first one is what Claude uses by default), then the defaults a normal
+  // service group offers: active region groups, 🚀 节点选择 → 👉 手动选择 → DIRECT
+  assert.deepEqual(members, [
+    'tencent-tokyo',
+    'litemoe-hy2',
+    '🇭🇰 香港节点',
+    '🇺🇸 美国节点',
+    '🚀 节点选择',
+    '👉 手动选择',
+    'DIRECT',
+  ]);
+  assert.equal(group!.default, 'tencent-tokyo');
+  assert.equal(group!.interrupt_exist_connections, true);
+  assert.ok(!members.includes('🇯🇵 日本节点'), 'inactive region groups must not be referenced');
+
+  // A node that declares the group in sources.conf is pulled to the head of the list
+  const declared = buildSingboxConfig({
+    airportNodes: [node('🇭🇰 HK-airport')],
+    customNodes: [
+      { ...node('some-other'), groups: [] },
+      { ...node('anthropic-tokyo'), groups: ['🧠 Anthropic'] },
+    ],
+    includeDefaultRules: false,
+  }) as Record<string, any>;
+  const declaredGroup = (declared.outbounds as Array<Record<string, any>>).find((o) => o.tag === '🧠 Anthropic');
+  assert.equal((declaredGroup!.outbounds as string[])[0], 'anthropic-tokyo');
+  assert.equal(declaredGroup!.default, 'anthropic-tokyo');
 });
 
 test('the default COMMON_PORTS of the router scripts and the worker agree', () => {

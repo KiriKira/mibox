@@ -67,7 +67,8 @@ export const DEFAULT_COMMON_PORTS = [22, 80, 143, 194, 443, 465, 587, 853, 993, 
  * Explicit rules instead of leaning on `ai.srs` alone: that third-party set drops the CDN/telemetry
  * hosts Claude needs and changes without notice. These matchers run ahead of it, so Claude traffic
  * stays on the AI policy group no matter how the upstream rule-set is edited.
- * Target group: 🤖 AI 平台 (the self-hosted tencent-tokyo node declares that group in sources.conf).
+ * Target group: 🧠 Anthropic — its own selector, so Claude can be pinned to one node independently of
+ * every other service group.
  */
 export const ANTHROPIC_HOSTS = [
   'servd-anthropic-website.b-cdn.net',
@@ -94,7 +95,9 @@ export const ANTHROPIC_SUFFIXES = [
 export const ANTHROPIC_KEYWORDS = ['datadog', 'sift'];
 /** Anthropic-owned ARIN allocations; domains are never resolved merely to match these. */
 export const ANTHROPIC_CIDRS = ['160.79.104.0/21', '2607:6bc0::/32'];
-export const ANTHROPIC_OUTBOUND = '🤖 AI 平台';
+export const ANTHROPIC_OUTBOUND = '🧠 Anthropic';
+/** Groups every service selector can offer, in addition to the region groups */
+const SERVICE_BASE_GROUPS = ['🚀 节点选择', '👉 手动选择'];
 
 /** Migrated from ShellCrash fake_ip_filter + fake_ip_filter.list (clean, without broken `*`) */
 const BASE_FAKEIP_BYPASS_DOMAINS = [
@@ -386,6 +389,25 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
 
   const mainChoices = [...new Set(['♻️ 自动选择', '👉 手动选择', ...activeRegionTags, 'DIRECT'])];
 
+  // 🧠 Anthropic: dedicated Claude exit. Members = nodes that declared this group in sources.conf first,
+  // then every self-built node (selectable regardless of the groups it declares), then the defaults a
+  // normal service group offers: the active region groups plus 🚀 节点选择 → 👉 手动选择 → DIRECT.
+  const isRegionTag = (t: string) => REGION_DEFS.some((d) => d.tag === t);
+  const anthropicMembers = [...new Set([
+    ...(extraGroupMembers.get(ANTHROPIC_OUTBOUND) || []),
+    ...customTags,
+    ...REGION_DEFS.map((d) => d.tag),
+    ...SERVICE_BASE_GROUPS,
+    'DIRECT',
+  ])].filter((m) => !isRegionTag(m) || activeRegionTags.includes(m));
+  const anthropicGroup: Record<string, unknown> = {
+    type: 'selector',
+    tag: ANTHROPIC_OUTBOUND,
+    outbounds: anthropicMembers.length > 0 ? anthropicMembers : ['DIRECT'],
+    default: anthropicMembers[0] ?? 'DIRECT',
+    interrupt_exist_connections: true,
+  };
+
   const outbounds: Record<string, unknown>[] = [
     {
       type: 'selector',
@@ -409,6 +431,7 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
       tolerance: 30,
     },
     serviceSelector('🤖 AI 平台', ['🇺🇸 美国节点', '🇯🇵 日本节点', '🇸🇬 新加坡节点', '🚀 节点选择']),
+    anthropicGroup,
     serviceSelector('📹 油管视频', ['🚀 节点选择', '🇭🇰 香港节点', '🇯🇵 日本节点', '🇺🇸 美国节点']),
     serviceSelector('🎥 奈飞视频', ['🚀 节点选择', '🇸🇬 新加坡节点', '🇯🇵 日本节点', '🇺🇸 美国节点']),
     serviceSelector('📲 电报消息', ['🚀 节点选择', '🇸🇬 新加坡节点', '🇭🇰 香港节点']),
