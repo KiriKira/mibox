@@ -607,6 +607,17 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
     { domain_suffix: ['argotunnel.com', 'cftunnel.com', 'cfargotunnel.com', 'uu.163.com'], outbound: 'DIRECT' },
     // Proxy servers (anti-double-tunnel) & VPN gateways always DIRECT
     ...bypassRouteRules,
+    // Anthropic / Claude: the highest-priority *domain* rules in the config. They sit ahead of user
+    // custom rules, extra raw rules and every rule-set (ai.srs included), so nothing else can pull Claude
+    // elsewhere. Outranking them are only the structural rules above: DNS hijack / sniff, clash_mode,
+    // private IPs, VPN & Cloudflare Tunnel ports/domains, and the anti-double-tunnel DIRECT entries.
+    {
+      domain: ANTHROPIC_HOSTS,
+      domain_suffix: ANTHROPIC_SUFFIXES,
+      domain_keyword: ANTHROPIC_KEYWORDS,
+      outbound: ANTHROPIC_OUTBOUND,
+    },
+    { ip_cidr: ANTHROPIC_CIDRS, outbound: ANTHROPIC_OUTBOUND },
     // User extra JSON rules & ordered custom rules (exact / wildcard / suffix / keyword / ip_cidr)
     ...(opts.extraRules || []),
     ...compiledRules.routeRules,
@@ -637,14 +648,6 @@ export function buildSingboxConfigWithMeta(opts: BuildConfigOptions): BuildConfi
           { inbound: ['ebpf-in'], ip_version: 6, outbound: IPV6_GROUP },
         ]
       : []),
-    // Anthropic / Claude matchers ahead of `ai.srs`: same set the Junction config uses
-    {
-      domain: ANTHROPIC_HOSTS,
-      domain_suffix: ANTHROPIC_SUFFIXES,
-      domain_keyword: ANTHROPIC_KEYWORDS,
-      outbound: ANTHROPIC_OUTBOUND,
-    },
-    { ip_cidr: ANTHROPIC_CIDRS, outbound: ANTHROPIC_OUTBOUND },
     { rule_set: ['ai'], outbound: '🤖 AI 平台' },
     { rule_set: ['youtube'], outbound: '📹 油管视频' },
     { rule_set: ['netflix', 'netflixip'], outbound: '🎥 奈飞视频' },

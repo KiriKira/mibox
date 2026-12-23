@@ -698,21 +698,7 @@ test('common_ports limits real addresses in the kernel and in route.rules, never
   assert.deepEqual(rules[at - 1], { rule_set: ['private'], outbound: 'DIRECT' });
   assert.deepEqual(rules[at + 1], { rule_set: ['cn', 'cnip'], ip_version: 6, outbound: '🎯 全球直连' });
   assert.deepEqual(rules[at + 2], { inbound: ['ebpf-in'], ip_version: 6, outbound: '🌐 IPv6 节点' });
-  assert.deepEqual(rules[at + 3], {
-    domain: [
-      'servd-anthropic-website.b-cdn.net',
-      'anthropic.com.cdn.cloudflare.net',
-      'anthropic.auth0.com',
-      'anthropic-com.ghost.io',
-      'browser-intake-us5-datadoghq.com',
-      'cdn.usefathom.com',
-    ],
-    domain_suffix: ANTHROPIC_SUFFIXES,
-    domain_keyword: ANTHROPIC_KEYWORDS,
-    outbound: '🧠 Anthropic',
-  });
-  assert.deepEqual(rules[at + 4], { ip_cidr: ANTHROPIC_CIDRS, outbound: '🧠 Anthropic' });
-  assert.deepEqual(rules[at + 5], { rule_set: ['ai'], outbound: '🤖 AI 平台' });
+  assert.deepEqual(rules[at + 3], { rule_set: ['ai'], outbound: '🤖 AI 平台' });
 
   // Empty: every port
   const all = await convert({ common_ports: [] });
@@ -752,6 +738,16 @@ test('Anthropic matchers from the Junction config run ahead of ai.srs and resolv
     (r) => Array.isArray(r.rule_set) && r.rule_set.length === 1 && r.rule_set[0] === 'ai'
   );
   assert.ok(aiAt > anthropicAt + 1, 'anthropic rules must come before the ai rule-set');
+
+  // Nothing of the user's own can shadow it: an explicit custom rule for the same domain comes later
+  const withCustom = await convert({ custom_rules: ['DOMAIN-SUFFIX,claude.ai,🤖 AI 平台'] });
+  const customRules = withCustom.route.rules;
+  const customAt = customRules.findIndex(
+    (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.length === 1 && r.domain_suffix[0] === 'claude.ai'
+  );
+  const anthropicWithCustom = customRules.findIndex((r) => Array.isArray(r.domain) && r.domain.includes('anthropic.auth0.com'));
+  assert.ok(customAt > anthropicWithCustom, 'anthropic rules must precede user custom rules');
+  assert.equal(customRules[anthropicWithCustom].outbound, '🧠 Anthropic');
 
   const dnsRules = (cfg as unknown as { dns: { rules: Array<Record<string, any>> } }).dns.rules;
   const dnsAt = dnsRules.findIndex((r) => Array.isArray(r.domain) && r.domain.includes('anthropic.auth0.com'));
